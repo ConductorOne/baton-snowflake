@@ -35,6 +35,8 @@ either environment variables or CLI flags. The process of obtaining the these va
 
 Connect to Tool in UI under Account Icon on lower right can give you the account identifier.
 
+Use the locator or the hyphenated `<orgname>-<accountname>` form. The period form (`<orgname>.<accountname>`) fails authentication with `JWT token is invalid`.
+
 ## Setup script for snowflake api key pair
 
 To execute the setup script needs
@@ -263,7 +265,21 @@ baton resources
 - Users
 - Account Roles
 - Databases
+- Tables
 - Integrations
+- Licenses
+- Secrets and RSA public keys (with `--sync-secrets`)
+- Programmatic access tokens (opt-in resource type)
+
+## Provisioning
+
+With `--provisioning`, the connector can:
+
+- Grant and revoke account roles to and from users (`GRANT ROLE` / `REVOKE ROLE`). Account roles cannot be granted to other account roles.
+- Create and delete users (account provisioning).
+- Run the `enable_user` and `disable_user` actions, which take a `user_id` argument.
+
+Databases are sync-only. To provision access to a database from C1, delegate the database's `owns` entitlement to the `assigned` entitlement of the account role that owns the database. Revoking that access revokes the whole role.
 
 ## Users
 
