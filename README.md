@@ -267,7 +267,7 @@ baton resources
 - Databases
 - Tables
 - Integrations
-- Licenses
+- Licenses (opt-in resource type)
 - Secrets and RSA public keys (with `--sync-secrets`)
 - Programmatic access tokens (opt-in resource type)
 
