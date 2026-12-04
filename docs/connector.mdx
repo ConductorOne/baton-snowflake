@@ -140,7 +140,7 @@ Repeat these steps for **Revoke access**, delegating to the same `assigned` enti
 A request for the database now grants the owner role to the user with `GRANT ROLE`. After the next sync, C1 lists the user on the database's `owns` entitlement, inherited from the role.
 
 <Note>
-**Delegate to the role that owns the database.** The connector derives database access from the database's owner only. If you delegate to a role that doesn't own the database, Snowflake grants the role and the request completes, but the user never appears on the database's `owns` entitlement.
+**Delegate to the role that owns the database.** If you delegate to a role that doesn't own the database, Snowflake grants the role and the request completes, but the user never appears on the database's `owns` entitlement.
 
 **Revoking database access revokes the whole role.** The revoke runs `REVOKE ROLE`, so the user also loses every other privilege that role carries, including access to other databases the role owns. To scope access to one database, use a dedicated role that owns only that database.
 
