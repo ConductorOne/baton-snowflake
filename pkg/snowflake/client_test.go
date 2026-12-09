@@ -403,11 +403,10 @@ func TestDrainRemainingPartitions_ErrorsOnSinglePartitionRowCountMismatch(t *tes
 }
 
 // TestDrainRemainingPartitions_HandlesAsyncStatementWithMultiplePartitions covers the 202 path:
-// the POST returns only a handle (statement went async), the follow-up handle GET returns
-// partition 0 plus partitionInfo, and the remaining partitions still have to be walked from
-// there. This is a separate code path from the inline case (resultSetInline() returns false, so
-// needsStatementResultFetch triggers the extra GET first) and exercises the same partition logic
-// afterward.
+// the POST returns 202 with only a handle (statement went async), the handle GET that
+// awaitStatementResult sends returns partition 0 plus partitionInfo, and the remaining partitions
+// still have to be walked from there. This is a separate code path from the inline case and
+// exercises the same partition logic afterward.
 func TestDrainRemainingPartitions_HandlesAsyncStatementWithMultiplePartitions(t *testing.T) {
 	const handle = "handle-async-multi"
 	columns := []map[string]interface{}{{"name": columnName, "type": "text"}, {"name": columnDatabaseName, "type": "text"}}
@@ -418,7 +417,8 @@ func TestDrainRemainingPartitions_HandlesAsyncStatementWithMultiplePartitions(t 
 		w.Header().Set("Content-Type", "application/json")
 		switch r.Method {
 		case http.MethodPost:
-			// 202-shaped: handle only, no result set yet.
+			// Handle only, no result set yet.
+			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{"statementHandle": handle})
 		case http.MethodGet:
 			partition := r.URL.Query().Get("partition")

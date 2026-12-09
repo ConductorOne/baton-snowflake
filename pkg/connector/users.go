@@ -625,8 +625,10 @@ func (o *userBuilder) fetchUserWithSQLRetry(ctx context.Context, userName string
 		if statusCode == http.StatusUnprocessableEntity {
 			is422 = true
 		} else if err != nil {
+			// Match the status as uhttp phrases it, not a bare "422": error messages also carry
+			// statement handles, which are hex and can contain those digits.
 			errStr := strings.ToLower(err.Error())
-			is422 = strings.Contains(errStr, "422") || strings.Contains(errStr, "unprocessable entity")
+			is422 = strings.Contains(errStr, "status 422") || strings.Contains(errStr, "unprocessable entity")
 		}
 
 		// If it's not a 422 error, or we've exhausted retries, return the error

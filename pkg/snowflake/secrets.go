@@ -28,7 +28,7 @@ func (c *Client) ListSecrets(ctx context.Context, database string) ([]Secret, er
 
 	var response ListSecretsRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, "ListSecrets", req, &response, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
 		// Snowflake's SQL API answers statement failures with HTTP 422 + QueryFailureStatus.
@@ -67,7 +67,7 @@ func (c *Client) UserRsa(ctx context.Context, username string) (*UserRsa, error)
 
 	var response RsaGetUserRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, "UserRsa", req, &response, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
 		// DESCRIBE USER requires MONITOR on the target user. Without it Snowflake answers 422

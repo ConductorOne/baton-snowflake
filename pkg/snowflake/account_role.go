@@ -104,26 +104,13 @@ func (c *Client) ListAccountRoles(ctx context.Context, cursor string, limit int)
 
 	var response ListAccountRolesRawResponse
 	var apiErr SnowflakeError
-	resp1, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-	defer closeResponseBody(resp1)
+	resp, err := c.doStatement(ctx, "ListAccountRoles", req, &response, &apiErr)
+	defer closeResponseBody(resp)
 	if err != nil {
 		return nil, dedupeAPIError(err)
 	}
-
 	l := ctxzap.Extract(ctx)
 	l.Debug("ListAccountRoles", zap.String("response.code", response.Code), zap.String("response.message", response.Message))
-
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListAccountRoles") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			return nil, dedupeAPIError(err)
-		}
-	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListAccountRoles", &response.StatementsApiResponseBase); err != nil {
 		return nil, err
@@ -251,25 +238,13 @@ func (c *Client) ListAccountRoleGrantees(ctx context.Context, roleName string, c
 			return nil, "", err
 		}
 
-		resp1, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp1)
+		resp, err := c.doStatement(ctx, "ListAccountRoleGrantees", req, &response, &apiErr)
+		defer closeResponseBody(resp)
 		if err != nil {
 			return nil, "", dedupeAPIError(err)
 		}
 
 		handle := response.StatementHandle
-
-		if c.needsStatementResultFetch(ctx, resp1, &response, "ListAccountRoleGrantees") {
-			req, err = c.GetStatementResponse(ctx, handle)
-			if err != nil {
-				return nil, "", err
-			}
-			resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-			defer closeResponseBody(resp2)
-			if err != nil {
-				return nil, "", dedupeAPIError(err)
-			}
-		}
 
 		numPartitions := len(response.ResultSetMetadata.PartitionInfo)
 		l := ctxzap.Extract(ctx)
@@ -352,7 +327,7 @@ func (c *Client) GetAccountRole(ctx context.Context, ss sessions.SessionStore, r
 
 	var response ListAccountRolesRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, "GetAccountRole", req, &response, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
 		statusCode := 0

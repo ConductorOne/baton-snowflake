@@ -122,9 +122,9 @@ func (c *Client) loadCredentials(ctx context.Context, ss sessions.SessionStore) 
 // listCredentials streams the view to emit one partition at a time, grouped by user.
 // A user's rows are held back until the next user starts, since they may continue in the following partition.
 //
-// Accepted risk: the result is fetched with a single follow-up GET, without polling. If the statement is still
-// running after it, the result is read as empty and the sync has no last-used dates, without a warning.
-// The view is small, so this needs an unusually slow warehouse, and the dates are optional.
+// The view needs a warehouse, so on a slow or cold one the statement can outlive the synchronous window; the
+// result is then polled, and a statement still running when the wait budget runs out is a retryable error
+// rather than an empty result that would drop every last-used date.
 func (c *Client) listCredentials(ctx context.Context, emit func(map[string][]Credential) error) error {
 	req, err := c.PostStatementRequest(ctx, []string{credentialsQuery})
 	if err != nil {
@@ -133,22 +133,10 @@ func (c *Client) listCredentials(ctx context.Context, emit func(map[string][]Cre
 
 	var response StatementsApiResponseBase
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, "ListCredentials", req, &response, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
 		return classifyCredentialsError(resp, &apiErr, err)
-	}
-
-	if c.needsStatementResultFetch(ctx, resp, &response, "ListCredentials") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			return classifyCredentialsError(resp2, &apiErr, err)
-		}
 	}
 
 	metadata := response.ResultSetMetadata

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/conductorone/baton-sdk/pkg/uhttp"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
 )
@@ -75,26 +74,13 @@ func (c *Client) ListDatabases(ctx context.Context, cursor string, limit int) ([
 
 	var response ListDatabasesRawResponse
 	var apiErr SnowflakeError
-	resp1, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-	defer closeResponseBody(resp1)
+	resp, err := c.doStatement(ctx, "ListDatabases", req, &response, &apiErr)
+	defer closeResponseBody(resp)
 	if err != nil {
 		return nil, dedupeAPIError(err)
 	}
-
 	l := ctxzap.Extract(ctx)
 	l.Debug("ListDatabases", zap.String("response.code", response.Code), zap.String("response.message", response.Message))
-
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListDatabases") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			return nil, dedupeAPIError(err)
-		}
-	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListDatabases", &response.StatementsApiResponseBase); err != nil {
 		return nil, err
@@ -123,7 +109,7 @@ func (c *Client) GetDatabase(ctx context.Context, name string) (*Database, int, 
 
 	var response ListDatabasesRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, "GetDatabase", req, &response, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
 		statusCode := 0
