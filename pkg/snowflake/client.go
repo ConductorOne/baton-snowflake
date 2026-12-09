@@ -462,7 +462,7 @@ func (c *Client) doStatement(ctx context.Context, op string, req *http.Request, 
 }
 
 func (c *Client) GetStatementResponse(ctx context.Context, statementHandle string) (*http.Request, error) {
-	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), statementHandle)
+	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), url.PathEscape(statementHandle))
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +483,7 @@ func (c *Client) GetStatementResponse(ctx context.Context, statementHandle strin
 
 // https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses#getting-the-results-from-the-response.
 func (c *Client) GetStatementPartition(ctx context.Context, statementHandle string, partitionID int) (*http.Request, error) {
-	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), statementHandle)
+	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), url.PathEscape(statementHandle))
 	if err != nil {
 		return nil, err
 	}
