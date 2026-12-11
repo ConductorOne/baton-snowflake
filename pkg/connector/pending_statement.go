@@ -14,18 +14,19 @@ import (
 
 // pendingStatementStateType marks the page-token state that carries a statement still running in
 // Snowflake. It sits on top of the page's own state in the pagination bag, so the cursor under it
-// is untouched and tokens without it parse as before.
+// is untouched and a token without it parses to its cursor.
 const pendingStatementStateType = "snowflake_pending_statement"
 
-// maxStatementHandoffAge bounds how long a page keeps handing the same statement on to its next
-// call. Past it the page waits one last budget and cancels the statement, the way paths without a
+// maxStatementHandoffAge bounds how long a page keeps handing its statement on to its next call,
+// resubmissions of the statement included. Past it the page waits one last budget and cancels the statement, the way paths without a
 // page token do, so a statement that never finishes cannot hold the sync until the run ends.
 const maxStatementHandoffAge = time.Hour
 
 // pendingStatement is a statement a page handed off to its next call instead of cancelling it.
 type pendingStatement struct {
 	Handle string `json:"handle"`
-	// Since is when the statement was first handed off, in Unix seconds.
+	// Since is when the page's first handoff began, in Unix seconds. A resubmitted statement keeps
+	// it, so maxStatementHandoffAge bounds the page, not one statement.
 	Since int64 `json:"since"`
 	// Handoffs counts the handoffs so far. It changes the token on every handoff: the SDK fails a
 	// page whose next token equals the token it was called with.

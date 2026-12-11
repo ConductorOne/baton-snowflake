@@ -241,7 +241,7 @@ func TestHandoff_StopsAfterMaxAge(t *testing.T) {
 	assert.Equal(t, 1, cancels)
 }
 
-// Tokens written before handoffs existed carry only the cursor, and still parse to it.
+// Tokens with no pending statement carry only the cursor, and parse to it.
 func TestParsePageToken_TokenWithoutPendingStatement(t *testing.T) {
 	bag := &pagination.Bag{}
 	token, err := bag.NextToken("CAROL")

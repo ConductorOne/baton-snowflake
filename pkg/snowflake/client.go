@@ -427,10 +427,11 @@ func (c *Client) pollStatement(
 		}
 		c.cancelStatement(ctx, op, handle)
 		// DeadlineExceeded is retried by the SDK and keeps the sync resumable; an empty result
-		// here would instead end pagination and drop everything after this page.
-		return uhttp.WrapErrors(codes.DeadlineExceeded,
-			fmt.Sprintf("baton-snowflake: %s: statement still running after %s (statementHandle=%s)",
-				op, time.Since(start).Round(time.Second), handle))
+		// here would instead end pagination and drop everything after this page. It is a plain
+		// status error, not the *StatementPendingError, because the statement is cancelled and must
+		// not be handed off.
+		pending := &StatementPendingError{Op: op, Handle: handle, Waited: time.Since(start)}
+		return uhttp.WrapErrors(codes.DeadlineExceeded, pending.Error())
 	}
 
 	for polls := 1; ; polls++ {
