@@ -373,13 +373,18 @@ func extractProfileFields(accountInfo *v2.AccountInfo, createReq *snowflake.Crea
 // List returns all the users from the database as resource objects.
 // Users include a UserTrait because they are the 'shape' of a standard user.
 func (o *userBuilder) List(ctx context.Context, parentResourceID *v2.ResourceId, opts rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
-	bag, cursor, err := parseCursorFromToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
+	page, err := parsePageToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
 	if err != nil {
 		return nil, nil, wrapError(err, "failed to get next page cursor")
 	}
+	bag := page.bag
 
-	users, err := o.client.ListUsers(ctx, cursor, resourcePageSize)
+	now := time.Now()
+	users, err := o.client.ListUsers(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
+		if next, ok := page.handOff(err, now); ok {
+			return nil, next, nil
+		}
 		return nil, nil, wrapError(err, "failed to list users")
 	}
 
@@ -625,8 +630,10 @@ func (o *userBuilder) fetchUserWithSQLRetry(ctx context.Context, userName string
 		if statusCode == http.StatusUnprocessableEntity {
 			is422 = true
 		} else if err != nil {
+			// Match the status as uhttp phrases it, not a bare "422": error messages also carry
+			// statement handles, which are hex and can contain those digits.
 			errStr := strings.ToLower(err.Error())
-			is422 = strings.Contains(errStr, "422") || strings.Contains(errStr, "unprocessable entity")
+			is422 = strings.Contains(errStr, "status 422") || strings.Contains(errStr, "unprocessable entity")
 		}
 
 		// If it's not a 422 error, or we've exhausted retries, return the error

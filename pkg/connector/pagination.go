@@ -6,20 +6,11 @@ import (
 )
 
 func parseCursorFromToken(i string, resourceID *v2.ResourceId) (*pagination.Bag, string, error) {
-	b := &pagination.Bag{}
-	err := b.Unmarshal(i)
+	page, err := parsePageToken(i, resourceID)
 	if err != nil {
 		return nil, "", err
 	}
-
-	if b.Current() == nil {
-		b.Push(pagination.PageState{
-			ResourceTypeID: resourceID.ResourceType,
-			ResourceID:     resourceID.Resource,
-		})
-	}
-
-	return b, b.PageToken(), nil
+	return page.bag, page.cursor, nil
 }
 
 func isLastPage(count int, pageSize int) bool {

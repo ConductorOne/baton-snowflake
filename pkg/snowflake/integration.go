@@ -79,23 +79,17 @@ func (c *Client) ListIntegrations(ctx context.Context) ([]Integration, error) {
 	l := ctxzap.Extract(ctx)
 	l.Debug("ListIntegrations", zap.String("response.code", response.Code), zap.String("response.message", response.Message))
 
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListIntegrations") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, err
+	resp2, err := c.awaitStatementResult(ctx, "ListIntegrations", resp1, &response, &apiErr)
+	defer closeResponseBody(resp2)
+	if err != nil {
+		if isAccessControlDenial(resp2, &apiErr) {
+			return nil, uhttp.WrapErrors(
+				codes.PermissionDenied,
+				"baton-snowflake: insufficient privileges to list integrations (statement result)",
+				ErrInsufficientPrivileges, err,
+			)
 		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			if isAccessControlDenial(resp2, &apiErr) {
-				return nil, uhttp.WrapErrors(
-					codes.PermissionDenied,
-					"baton-snowflake: insufficient privileges to list integrations (statement result)",
-					ErrInsufficientPrivileges, err,
-				)
-			}
-			return nil, dedupeAPIError(err)
-		}
+		return nil, dedupeAPIError(err)
 	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListIntegrations", &response.StatementsApiResponseBase); err != nil {
