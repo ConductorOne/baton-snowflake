@@ -88,7 +88,7 @@ func (r *ListAccountRoleGranteesRawResponse) GetAccountRoleGrantees() ([]Account
 	return accountRoleGrantees, nil
 }
 
-func (c *Client) ListAccountRoles(ctx context.Context, cursor string, limit int) ([]AccountRole, error) {
+func (c *Client) ListAccountRoles(ctx context.Context, cursor string, limit int, opts ...StatementOption) ([]AccountRole, error) {
 	var queries []string
 
 	if cursor != "" {
@@ -104,7 +104,7 @@ func (c *Client) ListAccountRoles(ctx context.Context, cursor string, limit int)
 
 	var response ListAccountRolesRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.doStatement(ctx, "ListAccountRoles", req, &response, &apiErr)
+	resp, err := c.doStatement(ctx, "ListAccountRoles", req, &response, &apiErr, opts...)
 	defer closeResponseBody(resp)
 	if err != nil {
 		return nil, dedupeAPIError(err)
@@ -226,7 +226,13 @@ func pageAccountRoleGrantees(cur accountRoleGranteesCursor, partition []AccountR
 // ListAccountRoleGrantees returns one page of grantees for the given role.
 // cursor is empty on the first call; subsequent calls pass the opaque cursor returned by the previous call.
 // The returned cursor is empty when all pages have been consumed.
-func (c *Client) ListAccountRoleGrantees(ctx context.Context, roleName string, cursor string, limit GranteePageLimit) ([]AccountRoleGrantee, string, error) {
+func (c *Client) ListAccountRoleGrantees(
+	ctx context.Context,
+	roleName string,
+	cursor string,
+	limit GranteePageLimit,
+	opts ...StatementOption,
+) ([]AccountRoleGrantee, string, error) {
 	var response ListAccountRoleGranteesRawResponse
 	var apiErr SnowflakeError
 
@@ -238,7 +244,7 @@ func (c *Client) ListAccountRoleGrantees(ctx context.Context, roleName string, c
 			return nil, "", err
 		}
 
-		resp, err := c.doStatement(ctx, "ListAccountRoleGrantees", req, &response, &apiErr)
+		resp, err := c.doStatement(ctx, "ListAccountRoleGrantees", req, &response, &apiErr, opts...)
 		defer closeResponseBody(resp)
 		if err != nil {
 			return nil, "", dedupeAPIError(err)

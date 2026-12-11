@@ -210,7 +210,7 @@ func (r *GetUserRawResponse) GetValueByColumnName(columnName string) (string, bo
 	return "", false
 }
 
-func (c *Client) ListUsers(ctx context.Context, cursor string, limit int) ([]User, error) {
+func (c *Client) ListUsers(ctx context.Context, cursor string, limit int, opts ...StatementOption) ([]User, error) {
 	var queries []string
 	if cursor != "" {
 		queries = append(queries, fmt.Sprintf("SHOW USERS LIMIT %d FROM '%s';", limit, escapeStringLiteral(cursor)))
@@ -225,7 +225,7 @@ func (c *Client) ListUsers(ctx context.Context, cursor string, limit int) ([]Use
 
 	var response ListUsersRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.doStatement(ctx, "ListUsers", req, &response, &apiErr)
+	resp, err := c.doStatement(ctx, "ListUsers", req, &response, &apiErr, opts...)
 	defer closeResponseBody(resp)
 	if err != nil {
 		return nil, dedupeAPIError(err)

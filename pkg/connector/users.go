@@ -373,13 +373,18 @@ func extractProfileFields(accountInfo *v2.AccountInfo, createReq *snowflake.Crea
 // List returns all the users from the database as resource objects.
 // Users include a UserTrait because they are the 'shape' of a standard user.
 func (o *userBuilder) List(ctx context.Context, parentResourceID *v2.ResourceId, opts rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
-	bag, cursor, err := parseCursorFromToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
+	page, err := parsePageToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
 	if err != nil {
 		return nil, nil, wrapError(err, "failed to get next page cursor")
 	}
+	bag := page.bag
 
-	users, err := o.client.ListUsers(ctx, cursor, resourcePageSize)
+	now := time.Now()
+	users, err := o.client.ListUsers(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
+		if next, ok := page.handOff(err, now); ok {
+			return nil, next, nil
+		}
 		return nil, nil, wrapError(err, "failed to list users")
 	}
 

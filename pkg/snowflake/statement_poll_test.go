@@ -3,6 +3,7 @@ package snowflake
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -534,4 +535,77 @@ func TestListUsers_FailedCancelKeepsTheOriginalError(t *testing.T) {
 	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 	assert.Contains(t, err.Error(), "still running")
 	assert.Len(t, srv.cancels(), 1)
+}
+
+// A handle carried in a page token can be gone by the time the next page resumes it: its result
+// expired (Snowflake answers 400 with code 000709), or the statement was cancelled or failed (422).
+// The page submits the statement again instead of failing.
+func TestListUsers_ResumedHandleThatIsGoneIsSubmittedAgain(t *testing.T) {
+	for name, gone := range map[string]scriptedReply{
+		"not found": {status: http.StatusBadRequest, body: map[string]interface{}{
+			"code": "000709", "message": "Statement " + pollTestHandle + " not found",
+		}},
+		"cancelled": {status: http.StatusUnprocessableEntity, body: map[string]interface{}{
+			"code": "000604", "message": "SQL execution canceled", "statementHandle": pollTestHandle,
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newAsyncStatementServer(t, showUsersResult("ALICE"), gone)
+			client := newPollTestClient(t, srv, time.Minute)
+
+			users, err := client.ListUsers(context.Background(), "", 50, ResumeStatement(pollTestHandle))
+			require.NoError(t, err)
+			require.Len(t, users, 1)
+			posts, gets := srv.counts()
+			assert.Equal(t, 1, gets, "the handle is tried first")
+			assert.Equal(t, 1, posts, "then the statement is submitted again")
+			assert.Empty(t, srv.cancels())
+		})
+	}
+}
+
+// A 400 without Snowflake's not-found code is a real error, not a gone handle.
+func TestListUsers_ResumeKeepsOtherBadRequests(t *testing.T) {
+	bad := scriptedReply{status: http.StatusBadRequest, body: map[string]interface{}{
+		"code": "390142", "message": "Incoming request does not contain a valid payload.",
+	}}
+	srv := newAsyncStatementServer(t, showUsersResult("ALICE"), bad)
+	client := newPollTestClient(t, srv, time.Minute)
+
+	_, err := client.ListUsers(context.Background(), "", 50, ResumeStatement(pollTestHandle))
+	require.Error(t, err)
+	posts, _ := srv.counts()
+	assert.Zero(t, posts)
+}
+
+// Resuming a handle that is still running polls it without submitting the statement again.
+func TestListUsers_ResumeStatementPollsWithoutSubmitting(t *testing.T) {
+	srv := newAsyncStatementServer(t, stillRunning(), stillRunning(), showUsersResult("ALICE"))
+	client := newPollTestClient(t, srv, time.Minute)
+
+	users, err := client.ListUsers(context.Background(), "", 50, ResumeStatement(pollTestHandle))
+	require.NoError(t, err)
+	require.Len(t, users, 1)
+	posts, gets := srv.counts()
+	assert.Zero(t, posts)
+	assert.Equal(t, 2, gets)
+}
+
+// With handoff, a statement still running when the budget runs out, including one whose GET is
+// cut off at the deadline, is returned as a *StatementPendingError and left running.
+func TestListUsers_HandoffLeavesTheStatementRunning(t *testing.T) {
+	for name, delay := range map[string]time.Duration{"budget spent": 0, "slow GET": time.Minute} {
+		t.Run(name, func(t *testing.T) {
+			srv := newAsyncStatementServer(t, stillRunning(), stillRunning())
+			srv.getDelay = delay
+			client := newPollTestClient(t, srv, 100*time.Millisecond)
+
+			_, err := client.ListUsers(context.Background(), "", 50, WithStatementHandoff())
+			var pending *StatementPendingError
+			require.True(t, errors.As(err, &pending), "got %v", err)
+			assert.Equal(t, pollTestHandle, pending.Handle)
+			assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "still retryable if a caller passes it on")
+			assert.Empty(t, srv.cancels(), "a handed-off statement must keep running")
+		})
+	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	ent "github.com/conductorone/baton-sdk/pkg/types/entitlement"
@@ -57,13 +58,18 @@ func databaseResource(database *snowflake.Database, syncSecrets bool) (*v2.Resou
 }
 
 func (o *databaseBuilder) List(ctx context.Context, parentResourceID *v2.ResourceId, opts rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
-	bag, cursor, err := parseCursorFromToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
+	page, err := parsePageToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
 	if err != nil {
 		return nil, nil, wrapError(err, "failed to get next page offset")
 	}
+	bag := page.bag
 
-	databases, err := o.client.ListDatabases(ctx, cursor, resourcePageSize)
+	now := time.Now()
+	databases, err := o.client.ListDatabases(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
+		if next, ok := page.handOff(err, now); ok {
+			return nil, next, nil
+		}
 		return nil, nil, wrapError(err, "failed to list databases")
 	}
 

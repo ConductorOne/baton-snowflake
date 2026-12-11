@@ -58,7 +58,7 @@ func (r *ListDatabasesRawResponse) GetDatabases() ([]Database, error) {
 	return databases, nil
 }
 
-func (c *Client) ListDatabases(ctx context.Context, cursor string, limit int) ([]Database, error) {
+func (c *Client) ListDatabases(ctx context.Context, cursor string, limit int, opts ...StatementOption) ([]Database, error) {
 	var queries []string
 
 	if cursor != "" {
@@ -74,7 +74,7 @@ func (c *Client) ListDatabases(ctx context.Context, cursor string, limit int) ([
 
 	var response ListDatabasesRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.doStatement(ctx, "ListDatabases", req, &response, &apiErr)
+	resp, err := c.doStatement(ctx, "ListDatabases", req, &response, &apiErr, opts...)
 	defer closeResponseBody(resp)
 	if err != nil {
 		return nil, dedupeAPIError(err)
