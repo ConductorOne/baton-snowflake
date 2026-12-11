@@ -321,6 +321,9 @@ const (
 	// statementPollDeadlineMargin is kept free before the context deadline so the call returns
 	// its own retryable error instead of being cut off mid-request.
 	statementPollDeadlineMargin = 15 * time.Second
+	// statementCancelTimeout bounds the best-effort request that cancels a statement this
+	// connector stopped waiting for.
+	statementCancelTimeout = 10 * time.Second
 )
 
 // statementPollConfig controls how awaitStatementResult polls a statement handle. A zero field
@@ -359,6 +362,11 @@ func (p statementPollConfig) withDefaults() statementPollConfig {
 // denials arrive on whichever leg reports the statement's outcome). Its body is already drained.
 // A failed GET is returned as uhttp reported it, with apiErr populated, so callers classify it the
 // same way as a failed POST.
+//
+// Each GET runs under the wait budget's deadline, so a slow response cannot use up the margin
+// left for returning the error. When the wait is given up (budget spent, caller cancelled, or no
+// response from Snowflake), the statement is cancelled: Snowflake would otherwise keep running it,
+// by default for up to two days, while the SDK's retry starts another copy.
 func (c *Client) awaitStatementResult(
 	ctx context.Context,
 	op string,
@@ -384,15 +392,37 @@ func (c *Client) awaitStatementResult(
 		deadline = ctxDeadline.Add(-statementPollDeadlineMargin)
 	}
 	interval := cfg.InitialInterval
+	pollCtx, cancelPoll := context.WithDeadline(ctx, deadline)
+	defer cancelPoll()
+
+	stillRunning := func() error {
+		// DeadlineExceeded is retried by the SDK and keeps the sync resumable; an empty result
+		// here would instead end pagination and drop everything after this page.
+		return uhttp.WrapErrors(codes.DeadlineExceeded,
+			fmt.Sprintf("baton-snowflake: %s: statement still running after %s (statementHandle=%s)",
+				op, time.Since(start).Round(time.Second), handle))
+	}
 
 	for polls := 1; ; polls++ {
-		req, err := c.GetStatementResponse(ctx, handle)
+		req, err := c.GetStatementResponse(pollCtx, handle)
 		if err != nil {
 			return nil, err
 		}
 		resp, err := c.Do(req, uhttp.WithJSONResponse(out), uhttp.WithErrorResponse(apiErr))
 		closeResponseBody(resp)
 		if err != nil {
+			switch {
+			case ctx.Err() != nil:
+				c.cancelStatement(ctx, op, handle)
+				return resp, ctx.Err()
+			case pollCtx.Err() != nil:
+				c.cancelStatement(ctx, op, handle)
+				return resp, stillRunning()
+			case resp == nil:
+				// No answer at all, so the statement's outcome is unknown and the retry will
+				// submit it again.
+				c.cancelStatement(ctx, op, handle)
+			}
 			return resp, err
 		}
 
@@ -426,22 +456,45 @@ func (c *Client) awaitStatementResult(
 		}
 
 		if time.Now().Add(interval).After(deadline) {
-			// DeadlineExceeded is retried by the SDK and keeps the sync resumable; an empty
-			// result here would instead end pagination and drop everything after this page.
-			return resp, uhttp.WrapErrors(codes.DeadlineExceeded,
-				fmt.Sprintf("baton-snowflake: %s: statement still running after %s (statementHandle=%s)",
-					op, time.Since(start).Round(time.Second), handle))
+			c.cancelStatement(ctx, op, handle)
+			return resp, stillRunning()
 		}
 
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			c.cancelStatement(ctx, op, handle)
 			return resp, ctx.Err()
 		case <-timer.C:
 		}
 		interval = min(interval*2, cfg.MaxInterval)
 	}
+}
+
+// cancelStatement asks Snowflake to stop a statement this connector is no longer waiting for. It is
+// best effort: it runs on its own short context, so it also works after ctx is cancelled, and a
+// failure is only logged, because the caller is already returning the error that matters.
+func (c *Client) cancelStatement(ctx context.Context, op, handle string) {
+	l := ctxzap.Extract(ctx)
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statementCancelTimeout)
+	defer cancel()
+
+	req, err := c.CancelStatementRequest(cancelCtx, handle)
+	if err != nil {
+		l.Warn("snowflake: could not build the request to cancel an abandoned statement",
+			zap.String("op", op), zap.String("statementHandle", handle), zap.Error(err))
+		return
+	}
+	resp, err := c.Do(req)
+	defer closeResponseBody(resp)
+	if err != nil {
+		l.Warn("snowflake: could not cancel an abandoned statement",
+			zap.String("op", op), zap.String("statementHandle", handle), zap.Error(err))
+		return
+	}
+	l.Info("snowflake: cancelled an abandoned statement",
+		zap.String("op", op), zap.String("statementHandle", handle))
 }
 
 // doStatement sends a statement request built by PostStatementRequest, decodes its response into
@@ -475,6 +528,28 @@ func (c *Client) GetStatementResponse(ctx context.Context, statementHandle strin
 	return c.NewRequest(
 		ctx,
 		http.MethodGet,
+		u,
+		uhttp.WithAcceptJSONHeader(),
+		uhttp.WithHeader(AuthTypeHeaderKey, AuthTypeHeaderValue),
+	)
+}
+
+// CancelStatementRequest builds POST /api/v2/statements/{handle}/cancel.
+// https://docs.snowflake.com/en/developer-guide/sql-api/reference#post-api-v2-statements-statementhandle-cancel
+func (c *Client) CancelStatementRequest(ctx context.Context, statementHandle string) (*http.Request, error) {
+	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), url.PathEscape(statementHandle), "cancel")
+	if err != nil {
+		return nil, err
+	}
+
+	u, err := url.Parse(stringUrl)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.NewRequest(
+		ctx,
+		http.MethodPost,
 		u,
 		uhttp.WithAcceptJSONHeader(),
 		uhttp.WithHeader(AuthTypeHeaderKey, AuthTypeHeaderValue),

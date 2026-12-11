@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,12 +26,19 @@ type scriptedReply struct {
 
 // asyncStatementServer answers the statement POST with post, and each GET on the statement
 // handle with the next entry of gets; once gets is exhausted it keeps repeating the last one.
+// A POST to {handle}/cancel is counted separately and answered with cancelStatus (200 if unset).
+// getDelay holds each GET back that long, or until the client gives up on it. Set cancelStatus
+// and getDelay before the first request.
 type asyncStatementServer struct {
 	*httptest.Server
 
-	mu       sync.Mutex
-	posts    int
-	getCalls int
+	cancelStatus int
+	getDelay     time.Duration
+
+	mu          sync.Mutex
+	posts       int
+	getCalls    int
+	cancelPaths []string
 }
 
 func (s *asyncStatementServer) counts() (int, int) {
@@ -39,17 +47,34 @@ func (s *asyncStatementServer) counts() (int, int) {
 	return s.posts, s.getCalls
 }
 
+// cancels returns the paths of the cancel requests received so far.
+func (s *asyncStatementServer) cancels() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.cancelPaths...)
+}
+
+const pollTestCancelPath = "/api/v2/statements/" + pollTestHandle + "/cancel"
+
 func newAsyncStatementServer(t *testing.T, post scriptedReply, gets ...scriptedReply) *asyncStatementServer {
 	t.Helper()
 	s := &asyncStatementServer{}
 	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		var reply scriptedReply
-		switch r.Method {
-		case http.MethodPost:
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/cancel"):
+			s.cancelPaths = append(s.cancelPaths, r.URL.Path)
+			reply = scriptedReply{status: http.StatusOK, body: map[string]interface{}{
+				"code": "000604", "sqlState": "57014", "message": "SQL execution canceled",
+			}}
+			if s.cancelStatus != 0 {
+				reply.status = s.cancelStatus
+			}
+		case r.Method == http.MethodPost:
 			s.posts++
 			reply = post
-		case http.MethodGet:
+		case r.Method == http.MethodGet:
 			if r.URL.Query().Get("partition") != "" {
 				s.mu.Unlock()
 				t.Errorf("unexpected partition GET: %s", r.URL)
@@ -64,6 +89,15 @@ func newAsyncStatementServer(t *testing.T, post scriptedReply, gets ...scriptedR
 			}
 			reply = gets[min(s.getCalls, len(gets)-1)]
 			s.getCalls++
+			if s.getDelay > 0 {
+				s.mu.Unlock()
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(s.getDelay):
+				}
+				s.mu.Lock()
+			}
 		default:
 			s.mu.Unlock()
 			t.Errorf("unexpected request: %s %s", r.Method, r.URL)
@@ -155,6 +189,7 @@ func TestListUsers_PollsUntilAsyncStatementFinishes(t *testing.T) {
 	posts, gets := srv.counts()
 	assert.Equal(t, 1, posts)
 	assert.Equal(t, 3, gets, "two still-running polls, then the result")
+	assert.Empty(t, srv.cancels(), "a finished statement must not be cancelled")
 }
 
 // A statement that is still running when the wait budget runs out must fail the page with a
@@ -171,6 +206,8 @@ func TestListUsers_StatementStillRunningAfterBudgetIsRetryableError(t *testing.T
 	assert.Contains(t, err.Error(), pollTestHandle)
 	_, gets := srv.counts()
 	assert.Greater(t, gets, 1, "the handle should have been polled more than once")
+	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels(),
+		"the abandoned statement must be cancelled, or Snowflake keeps running it next to the retry")
 }
 
 // The wait stops short of the caller's context deadline, so the page fails with its own
@@ -297,6 +334,7 @@ func TestRemoveProgrammaticAccessToken_StillRunningIsNotSuccess(t *testing.T) {
 	err := client.RemoveProgrammaticAccessToken(context.Background(), "ALICE", "TOKEN")
 	require.Error(t, err)
 	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
 }
 
 // Reads that go through executeStatement are polled like every other query.
@@ -429,4 +467,71 @@ func TestListUsers_PollingStopsWhenContextIsCancelled(t *testing.T) {
 	assert.Nil(t, users)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels(),
+		"the cancel request must not reuse the caller's cancelled context")
+}
+
+// A handle GET that is slow to answer is cut off at the wait budget's deadline, including the
+// first one, so it cannot use up the time kept free for returning the retryable error.
+func TestListUsers_SlowHandleGETIsBoundedByTheDeadline(t *testing.T) {
+	srv := newAsyncStatementServer(t, stillRunning(), stillRunning())
+	srv.getDelay = time.Minute
+	client := newPollTestClient(t, srv, 100*time.Millisecond)
+
+	start := time.Now()
+	users, err := client.ListUsers(context.Background(), "", 50)
+	require.Error(t, err)
+	assert.Nil(t, users)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Contains(t, err.Error(), "still running")
+	assert.Less(t, time.Since(start), 10*time.Second)
+	_, gets := srv.counts()
+	assert.Equal(t, 1, gets, "the first GET is the one cut off")
+	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
+}
+
+// Cancelling the caller's context while a handle GET is in flight returns the caller's error,
+// not the wait budget's.
+func TestListUsers_CallerCancelDuringSlowHandleGETIsPreserved(t *testing.T) {
+	srv := newAsyncStatementServer(t, stillRunning(), stillRunning())
+	srv.getDelay = time.Minute
+	client := newPollTestClient(t, srv, time.Hour)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		for {
+			if _, gets := srv.counts(); gets > 0 {
+				cancel()
+				return
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+
+	start := time.Now()
+	_, err := client.ListUsers(ctx, "", 50)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, context.Canceled)
+	assert.NotEqual(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Less(t, time.Since(start), 10*time.Second)
+	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
+}
+
+// Cancelling is best effort: when Snowflake refuses it, the page still fails with the retryable
+// "still running" error, not with the cancel's error.
+func TestListUsers_FailedCancelKeepsTheOriginalError(t *testing.T) {
+	srv := newAsyncStatementServer(t, stillRunning(), stillRunning())
+	srv.cancelStatus = http.StatusUnprocessableEntity
+	client := newPollTestClient(t, srv, 20*time.Millisecond)
+
+	_, err := client.ListUsers(context.Background(), "", 50)
+	require.Error(t, err)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Contains(t, err.Error(), "still running")
+	assert.Len(t, srv.cancels(), 1)
 }
