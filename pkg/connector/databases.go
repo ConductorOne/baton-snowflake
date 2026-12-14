@@ -67,10 +67,11 @@ func (o *databaseBuilder) List(ctx context.Context, parentResourceID *v2.Resourc
 	now := time.Now()
 	databases, err := o.client.ListDatabases(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
-		if next, ok := page.handOff(err, now); ok {
-			return nil, next, nil
+		next, err := page.handOff(err, now)
+		if err != nil {
+			return nil, nil, wrapError(err, "failed to list databases")
 		}
-		return nil, nil, wrapError(err, "failed to list databases")
+		return nil, next, nil
 	}
 
 	var resources []*v2.Resource

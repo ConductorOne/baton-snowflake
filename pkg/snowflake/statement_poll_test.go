@@ -35,6 +35,8 @@ type asyncStatementServer struct {
 
 	cancelStatus int
 	getDelay     time.Duration
+	// dropGETs closes the connection on every handle GET without answering.
+	dropGETs bool
 
 	mu          sync.Mutex
 	posts       int
@@ -90,6 +92,16 @@ func newAsyncStatementServer(t *testing.T, post scriptedReply, gets ...scriptedR
 			}
 			reply = gets[min(s.getCalls, len(gets)-1)]
 			s.getCalls++
+			if s.dropGETs {
+				s.mu.Unlock()
+				conn, _, err := w.(http.Hijacker).Hijack()
+				if err != nil {
+					t.Errorf("hijack: %v", err)
+					return
+				}
+				_ = conn.Close()
+				return
+			}
 			if s.getDelay > 0 {
 				s.mu.Unlock()
 				select {
@@ -538,8 +550,8 @@ func TestListUsers_FailedCancelKeepsTheOriginalError(t *testing.T) {
 }
 
 // A handle carried in a page token can be gone by the time the next page resumes it: its result
-// expired (Snowflake answers 400 with code 000709), or the statement was cancelled or failed (422).
-// The page submits the statement again instead of failing.
+// expired (Snowflake answers 400 with code 000709), or the statement was cancelled (422 with code
+// 000604). The page submits the statement again instead of failing.
 func TestListUsers_ResumedHandleThatIsGoneIsSubmittedAgain(t *testing.T) {
 	for name, gone := range map[string]scriptedReply{
 		"not found": {status: http.StatusBadRequest, body: map[string]interface{}{
@@ -560,6 +572,31 @@ func TestListUsers_ResumedHandleThatIsGoneIsSubmittedAgain(t *testing.T) {
 			assert.Equal(t, 1, gets, "the handle is tried first")
 			assert.Equal(t, 1, posts, "then the statement is submitted again")
 			assert.Empty(t, srv.cancels())
+		})
+	}
+}
+
+// A resumed statement that failed in Snowflake (422 with any code but the cancelled one) returns
+// its own error. Submitting it again would repeat the failing work and hide that error.
+func TestListUsers_ResumedStatementThatFailedIsNotSubmittedAgain(t *testing.T) {
+	for name, failed := range map[string]scriptedReply{
+		"SQL error": {status: http.StatusUnprocessableEntity, body: map[string]interface{}{
+			"code": "002003", "message": "SQL compilation error", "statementHandle": pollTestHandle,
+		}},
+		"statement timeout": {status: http.StatusUnprocessableEntity, body: map[string]interface{}{
+			"code": "000630", "message": "Statement reached its statement or warehouse timeout", "statementHandle": pollTestHandle,
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv := newAsyncStatementServer(t, showUsersResult("ALICE"), failed)
+			client := newPollTestClient(t, srv, time.Minute)
+
+			_, err := client.ListUsers(context.Background(), "", 50, ResumeStatement(pollTestHandle))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), failed.body["message"])
+			posts, gets := srv.counts()
+			assert.Equal(t, 1, gets)
+			assert.Zero(t, posts, "a failed statement must not be submitted again")
 		})
 	}
 }
@@ -606,6 +643,44 @@ func TestListUsers_HandoffLeavesTheStatementRunning(t *testing.T) {
 			assert.Equal(t, pollTestHandle, pending.Handle)
 			assert.Equal(t, codes.DeadlineExceeded, status.Code(err), "still retryable if a caller passes it on")
 			assert.Empty(t, srv.cancels(), "a handed-off statement must keep running")
+		})
+	}
+}
+
+// A handle GET that fails without saying anything about the statement (no answer, 429, 5xx) is
+// not retried by uhttp. With handoff the statement is left running for the next call; without it
+// the statement is cancelled and the error is retryable, so the SDK's retry does not run a second
+// copy next to the first.
+func TestListUsers_FailedHandleGET(t *testing.T) {
+	for name, tc := range map[string]struct {
+		get  scriptedReply
+		drop bool
+	}{
+		"503":                {get: scriptedReply{status: http.StatusServiceUnavailable, body: map[string]interface{}{"message": "unavailable"}}},
+		"429":                {get: scriptedReply{status: http.StatusTooManyRequests, body: map[string]interface{}{"message": "slow down"}}},
+		"dropped connection": {get: stillRunning(), drop: true},
+	} {
+		t.Run(name+"/handoff", func(t *testing.T) {
+			srv := newAsyncStatementServer(t, stillRunning(), tc.get)
+			srv.dropGETs = tc.drop
+			client := newPollTestClient(t, srv, time.Minute)
+
+			_, err := client.ListUsers(context.Background(), "", 50, WithStatementHandoff())
+			var pending *StatementPendingError
+			require.True(t, errors.As(err, &pending), "got %v", err)
+			assert.Equal(t, pollTestHandle, pending.Handle)
+			assert.False(t, pending.Cancelled)
+			assert.Empty(t, srv.cancels(), "a handed-off statement must keep running")
+		})
+		t.Run(name+"/no handoff", func(t *testing.T) {
+			srv := newAsyncStatementServer(t, stillRunning(), tc.get)
+			srv.dropGETs = tc.drop
+			client := newPollTestClient(t, srv, time.Minute)
+
+			_, err := client.ListUsers(context.Background(), "", 50)
+			require.Error(t, err)
+			assert.Equal(t, codes.Unavailable, status.Code(err))
+			assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
 		})
 	}
 }

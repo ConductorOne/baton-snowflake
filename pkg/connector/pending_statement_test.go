@@ -230,12 +230,14 @@ func TestHandoff_StopsAfterMaxAge(t *testing.T) {
 		Since:    time.Now().Add(-maxStatementHandoffAge - time.Minute).Unix(),
 		Handoffs: 20,
 	}
-	token, ok := page.handOff(&snowflake.StatementPendingError{Handle: handoffTestHandle}, time.Now())
-	require.True(t, ok)
+	token, err := page.handOff(&snowflake.StatementPendingError{Handle: handoffTestHandle}, time.Now())
+	require.NoError(t, err)
 
+	// FailedPrecondition, not a retryable code: a retry would carry the same expired token and
+	// submit and cancel the statement again, forever.
 	_, _, err = b.List(shortBudgetContext(t), nil, rs.SyncOpAttrs{PageToken: pagination.Token{Token: token.NextPageToken}})
 	require.Error(t, err)
-	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 	posts, _, cancels := srv.counts()
 	assert.Zero(t, posts)
 	assert.Equal(t, 1, cancels)
@@ -261,8 +263,8 @@ func TestParsePageToken_PendingStatementKeepsTheCursor(t *testing.T) {
 	page, err := parsePageToken(token, &v2.ResourceId{ResourceType: userResourceType.Id})
 	require.NoError(t, err)
 
-	next, ok := page.handOff(&snowflake.StatementPendingError{Handle: handoffTestHandle}, time.Unix(1000, 0))
-	require.True(t, ok)
+	next, err := page.handOff(&snowflake.StatementPendingError{Handle: handoffTestHandle}, time.Unix(1000, 0))
+	require.NoError(t, err)
 
 	resumed, err := parsePageToken(next.NextPageToken, &v2.ResourceId{ResourceType: userResourceType.Id})
 	require.NoError(t, err)
@@ -275,6 +277,20 @@ func TestParsePageToken_PendingStatementKeepsTheCursor(t *testing.T) {
 func TestHandOff_IgnoresOtherErrors(t *testing.T) {
 	page, err := parsePageToken("", &v2.ResourceId{ResourceType: userResourceType.Id})
 	require.NoError(t, err)
-	_, ok := page.handOff(status.Error(codes.DeadlineExceeded, "statement still running"), time.Now())
-	assert.False(t, ok)
+	original := status.Error(codes.DeadlineExceeded, "statement still running")
+	next, err := page.handOff(original, time.Now())
+	assert.Nil(t, next)
+	assert.Equal(t, original, err)
+}
+
+// A cancelled statement has no handle left to hand off. Before the page expires it stays the
+// retryable error the client returned.
+func TestHandOff_CancelledStatementIsNotHandedOff(t *testing.T) {
+	page, err := parsePageToken("", &v2.ResourceId{ResourceType: userResourceType.Id})
+	require.NoError(t, err)
+	page.pending = &pendingStatement{Handle: handoffTestHandle, Since: time.Now().Unix(), Handoffs: 1}
+
+	next, err := page.handOff(&snowflake.StatementPendingError{Handle: handoffTestHandle, Cancelled: true}, time.Now())
+	assert.Nil(t, next)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 }

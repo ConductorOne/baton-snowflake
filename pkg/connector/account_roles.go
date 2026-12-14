@@ -48,10 +48,11 @@ func (o *accountRoleBuilder) List(ctx context.Context, parentResourceID *v2.Reso
 	now := time.Now()
 	accountRoles, err := o.client.ListAccountRoles(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
-		if next, ok := page.handOff(err, now); ok {
-			return nil, next, nil
+		next, err := page.handOff(err, now)
+		if err != nil {
+			return nil, nil, wrapError(err, "failed to list account roles")
 		}
-		return nil, nil, wrapError(err, "failed to list account roles")
+		return nil, next, nil
 	}
 
 	if err := o.client.CacheAccountRoles(ctx, opts.Session, accountRoles); err != nil {
@@ -146,10 +147,11 @@ func (o *accountRoleBuilder) Grants(ctx context.Context, resource *v2.Resource, 
 	accountRoleGrantees, nextCursor, err := o.client.ListAccountRoleGrantees(
 		ctx, resource.DisplayName, page.cursor, accountRoleGrantsPageLimit(resource), page.statementOptions(now)...)
 	if err != nil {
-		if next, ok := page.handOff(err, now); ok {
-			return nil, next, nil
+		next, err := page.handOff(err, now)
+		if err != nil {
+			return nil, nil, wrapError(err, "failed to list account role grantees")
 		}
-		return nil, nil, wrapError(err, "failed to list account role grantees")
+		return nil, next, nil
 	}
 
 	var grants []*v2.Grant

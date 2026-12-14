@@ -382,10 +382,11 @@ func (o *userBuilder) List(ctx context.Context, parentResourceID *v2.ResourceId,
 	now := time.Now()
 	users, err := o.client.ListUsers(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
-		if next, ok := page.handOff(err, now); ok {
-			return nil, next, nil
+		next, err := page.handOff(err, now)
+		if err != nil {
+			return nil, nil, wrapError(err, "failed to list users")
 		}
-		return nil, nil, wrapError(err, "failed to list users")
+		return nil, next, nil
 	}
 
 	if len(users) == 0 {
