@@ -216,7 +216,7 @@ func TestHandoff_PageResumesTheRunningStatement(t *testing.T) {
 }
 
 // Past maxStatementHandoffAge the page stops handing the statement on: it waits one more budget,
-// cancels the statement and fails with a retryable error, like the paths that have no page token.
+// cancels the statement and fails with FailedPrecondition.
 func TestHandoff_StopsAfterMaxAge(t *testing.T) {
 	srv := newHandoffServer(t, nil)
 	client, err := snowflake.New(srv.URL, snowflake.JWTConfig{}, srv.Client())
@@ -233,8 +233,6 @@ func TestHandoff_StopsAfterMaxAge(t *testing.T) {
 	token, err := page.handOff(&snowflake.StatementPendingError{Handle: handoffTestHandle}, time.Now())
 	require.NoError(t, err)
 
-	// FailedPrecondition, not a retryable code: a retry would carry the same expired token and
-	// submit and cancel the statement again, forever.
 	_, _, err = b.List(shortBudgetContext(t), nil, rs.SyncOpAttrs{PageToken: pagination.Token{Token: token.NextPageToken}})
 	require.Error(t, err)
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))

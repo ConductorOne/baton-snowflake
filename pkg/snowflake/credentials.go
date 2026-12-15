@@ -122,9 +122,8 @@ func (c *Client) loadCredentials(ctx context.Context, ss sessions.SessionStore) 
 // listCredentials streams the view to emit one partition at a time, grouped by user.
 // A user's rows are held back until the next user starts, since they may continue in the following partition.
 //
-// The view needs a warehouse, so on a slow or cold one the statement can outlive the synchronous window; the
-// result is then polled, and a statement still running when the wait budget runs out is a retryable error
-// rather than an empty result that would drop every last-used date.
+// A statement still running after the wait budget (slow or cold warehouse) is a retryable error, not an
+// empty result that would drop every last-used date.
 func (c *Client) listCredentials(ctx context.Context, emit func(map[string][]Credential) error) error {
 	req, err := c.PostStatementRequest(ctx, []string{credentialsQuery})
 	if err != nil {
