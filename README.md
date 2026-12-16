@@ -278,6 +278,7 @@ With `--provisioning`, the connector can:
 - Grant and revoke account roles to and from users (`GRANT ROLE` / `REVOKE ROLE`). Account roles cannot be granted to other account roles.
 - Create and delete users (account provisioning).
 - Run the `enable_user` and `disable_user` actions, which take a `user_id` argument.
+- Issue and revoke Snowflake programmatic access tokens for existing users (`--issue-credentials`). Snowflake imposes prerequisites on the target user; see `docs/connector.mdx`.
 
 Databases are sync-only. To provision access to a database from C1, delegate the database's `owns` entitlement to the `assigned` entitlement of the account role that owns the database. Revoking that access revokes the whole role.
 
