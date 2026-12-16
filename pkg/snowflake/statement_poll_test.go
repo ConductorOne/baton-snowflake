@@ -350,6 +350,35 @@ func TestRemoveProgrammaticAccessToken_StillRunningIsNotSuccess(t *testing.T) {
 	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
 }
 
+// Issuing a programmatic access token polls a 202 like any other statement. The secret exists
+// only in this one response, so a 202 read as the result would lose the credential Snowflake
+// had already created.
+func TestCreateProgrammaticAccessToken_PollsAsyncStatement(t *testing.T) {
+	issued := statementResult200([]string{"token_name", "token_secret"}, []string{"TOKEN", "the-secret"})
+	srv := newAsyncStatementServer(t, stillRunning(), stillRunning(), issued)
+	client := newPollTestClient(t, srv, time.Minute)
+
+	secret, err := client.CreateProgrammaticAccessToken(context.Background(), "ALICE", "TOKEN", "", 1)
+	require.NoError(t, err)
+	assert.Equal(t, "the-secret", secret)
+	_, gets := srv.counts()
+	assert.Equal(t, 2, gets, "one still-running poll, then the result")
+}
+
+// An issuance still running when the wait budget runs out is an error, never an empty secret:
+// the token may exist in Snowflake by then, and a caller handed "" would record a credential
+// nobody can use and nobody can revoke.
+func TestCreateProgrammaticAccessToken_StillRunningIsNotAnEmptySecret(t *testing.T) {
+	srv := newAsyncStatementServer(t, stillRunning(), stillRunning())
+	client := newPollTestClient(t, srv, 20*time.Millisecond)
+
+	secret, err := client.CreateProgrammaticAccessToken(context.Background(), "ALICE", "TOKEN", "", 1)
+	require.Error(t, err)
+	assert.Empty(t, secret)
+	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
+}
+
 // Reads that go through executeStatement are polled like every other query.
 func TestListProgrammaticAccessTokens_PollsAsyncStatement(t *testing.T) {
 	tokens := scriptedReply{status: http.StatusOK, body: map[string]interface{}{
