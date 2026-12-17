@@ -350,9 +350,9 @@ func TestRemoveProgrammaticAccessToken_StillRunningIsNotSuccess(t *testing.T) {
 	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
 }
 
-// Issuing a programmatic access token polls a 202 like any other statement. The secret exists
-// only in this one response, so a 202 read as the result would lose the credential Snowflake
-// had already created.
+// Issuing a programmatic access token polls a 202 like any other statement. The secret is
+// returned only in the finished statement's result: read as the result, the 202 has no rows, so
+// the issuance would fail even though Snowflake goes on to create the token.
 func TestCreateProgrammaticAccessToken_PollsAsyncStatement(t *testing.T) {
 	issued := statementResult200([]string{"token_name", "token_secret"}, []string{"TOKEN", "the-secret"})
 	srv := newAsyncStatementServer(t, stillRunning(), stillRunning(), issued)
