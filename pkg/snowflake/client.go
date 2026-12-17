@@ -15,6 +15,7 @@ import (
 	"github.com/conductorone/baton-sdk/pkg/uhttp"
 	"github.com/grpc-ecosystem/go-grpc-middleware/logging/zap/ctxzap"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/protoadapt"
 )
@@ -51,6 +52,8 @@ type (
 
 		AccountUrl       string
 		StatementsApiUrl *url.URL
+
+		statementPoll statementPollConfig
 	}
 	PartitionInfo struct {
 		RowCount int `json:"rowCount"`
@@ -242,9 +245,14 @@ func (c *Client) PostStatementRequestWithRole(ctx context.Context, queries []str
 }
 
 // statementResult is satisfied by every POST /api/v2/statements response type in this package:
-// each one embeds StatementsApiResponseBase, which promotes resultSetInline.
+// each one embeds StatementsApiResponseBase, which promotes its methods.
 type statementResult interface {
 	resultSetInline() bool
+	statementHandle() string
+}
+
+func (r *StatementsApiResponseBase) statementHandle() string {
+	return r.StatementHandle
 }
 
 // resultSetInline reports whether this decoded response already carries the statement's result
@@ -255,15 +263,16 @@ func (r *StatementsApiResponseBase) resultSetInline() bool {
 	return len(r.ResultSetMetadata.RowTypes) > 0
 }
 
-// needsStatementResultFetch reports whether a follow-up GET on the statement handle is required to
-// obtain the result set of a statement just submitted via POST /api/v2/statements.
+// needsStatementResultFetch reports whether the result set of a statement just submitted via
+// POST /api/v2/statements still has to be collected from its statement handle.
 //
 // Snowflake answers the POST with 200 and the complete result set - resultSetMetaData plus data -
 // when the statement finishes inside the API's synchronous window, and with 202 and only a
-// statement handle when it does not. Every SHOW command this connector issues is metadata-only and
-// completes synchronously, so the follow-up GET returns a byte-identical body and is a wasted round
-// trip. That matters at scale: a full sync issues one statement per table, so on a large account
-// the redundant leg is tens of thousands of serial round trips.
+// statement handle when it does not. Most statements this connector issues finish inside the
+// window, and skipping the handle for them matters at scale: a full sync issues one statement per
+// table, so on a large account it saves tens of thousands of serial round trips. Large results
+// (SHOW USERS on a big account, for example) do outlive the window, and those are polled by
+// awaitStatementResult.
 //
 // The check is deliberately two-sided - a 200 AND a result set actually present in the decoded
 // body. Keying on the status alone would silently return an empty result for any response shaped
@@ -275,9 +284,7 @@ func (c *Client) needsStatementResultFetch(ctx context.Context, resp *http.Respo
 		status = resp.StatusCode
 	}
 
-	// reason is empty when the result set is already in hand. Otherwise it names why this call
-	// still has to spend the second round trip, which is the thing worth being able to grep for:
-	// a sync that is unexpectedly slow, or unexpectedly empty, is diagnosed from these.
+	// reason names why the result must be polled for; slow or empty syncs are diagnosed from it.
 	reason := ""
 	switch {
 	case resp == nil:
@@ -302,8 +309,319 @@ func (c *Client) needsStatementResultFetch(ctx context.Context, resp *http.Respo
 	return reason != ""
 }
 
+const (
+	defaultStatementPollInitialInterval = 500 * time.Millisecond
+	defaultStatementPollMaxInterval     = 5 * time.Second
+	// defaultStatementPollMaxWait leaves room in a C1-hosted RPC (5 min Lambda timeout by default)
+	// for the rest of the page's work.
+	defaultStatementPollMaxWait = 3 * time.Minute
+	// statementPollDeadlineMargin is kept free before the context deadline to return our own error.
+	statementPollDeadlineMargin = 15 * time.Second
+	// statementCancelTimeout bounds the best-effort cancel of an abandoned statement.
+	statementCancelTimeout = 10 * time.Second
+)
+
+// statementPollConfig controls how awaitStatementResult polls a statement handle. A zero field
+// means its default.
+type statementPollConfig struct {
+	InitialInterval time.Duration
+	MaxInterval     time.Duration
+	MaxWait         time.Duration
+}
+
+func (p statementPollConfig) withDefaults() statementPollConfig {
+	if p.InitialInterval <= 0 {
+		p.InitialInterval = defaultStatementPollInitialInterval
+	}
+	if p.MaxInterval <= 0 {
+		p.MaxInterval = defaultStatementPollMaxInterval
+	}
+	if p.MaxWait <= 0 {
+		p.MaxWait = defaultStatementPollMaxWait
+	}
+	return p
+}
+
+// awaitStatementResult polls the handle of a statement whose POST did not carry the result set,
+// until it returns 200. A 202 is still running, and decoding it as the result would end pagination
+// early. The returned response (nil if nothing was fetched) is the last GET's, for the caller's
+// error classification. A statement given up on is cancelled: Snowflake would otherwise keep
+// running it (by default for up to two days) next to the SDK's retry.
+func (c *Client) awaitStatementResult(
+	ctx context.Context,
+	op string,
+	postResp *http.Response,
+	out statementResult,
+	apiErr *SnowflakeError,
+) (*http.Response, error) {
+	return c.awaitStatement(ctx, op, postResp, out, apiErr, false)
+}
+
+// awaitStatement is awaitStatementResult with pollStatement's handoff choice.
+func (c *Client) awaitStatement(
+	ctx context.Context,
+	op string,
+	postResp *http.Response,
+	out statementResult,
+	apiErr *SnowflakeError,
+	handoff bool,
+) (*http.Response, error) {
+	// Read once: every poll decodes into out.
+	handle := out.statementHandle()
+	if !c.needsStatementResultFetch(ctx, postResp, out, op) {
+		return nil, nil
+	}
+	if handle == "" {
+		return nil, uhttp.WrapErrors(codes.Internal,
+			fmt.Sprintf("%s: statement result is not in the response and there is no statement handle to fetch it from", op))
+	}
+	return c.pollStatement(ctx, op, handle, out, apiErr, handoff)
+}
+
+// pollStatement polls handle as described on awaitStatementResult. With handoff, a statement it
+// stops waiting for is not cancelled but returned as a *StatementPendingError.
+func (c *Client) pollStatement(
+	ctx context.Context,
+	op string,
+	handle string,
+	out statementResult,
+	apiErr *SnowflakeError,
+	handoff bool,
+) (*http.Response, error) {
+	l := ctxzap.Extract(ctx)
+	cfg := c.statementPoll.withDefaults()
+	start := time.Now()
+	deadline := start.Add(cfg.MaxWait)
+	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Add(-statementPollDeadlineMargin).Before(deadline) {
+		deadline = ctxDeadline.Add(-statementPollDeadlineMargin)
+	}
+	interval := cfg.InitialInterval
+	pollCtx, cancelPoll := context.WithDeadline(ctx, deadline)
+	defer cancelPoll()
+
+	// stillRunning returns a retryable error, never an empty result, so pagination is not cut short.
+	stillRunning := func() error {
+		pending := &StatementPendingError{Op: op, Handle: handle, Waited: time.Since(start)}
+		if handoff {
+			return pending
+		}
+		c.cancelStatement(ctx, op, handle)
+		pending.Cancelled = true
+		return pending
+	}
+
+	for polls := 1; ; polls++ {
+		req, err := c.GetStatementResponse(pollCtx, handle)
+		if err != nil {
+			return nil, err
+		}
+		resp, err := c.Do(req, uhttp.WithJSONResponse(out), uhttp.WithErrorResponse(apiErr))
+		closeResponseBody(resp)
+		if err != nil {
+			switch {
+			case ctx.Err() != nil:
+				c.cancelStatement(ctx, op, handle)
+				return resp, ctx.Err()
+			case pollCtx.Err() != nil:
+				return resp, stillRunning()
+			case resp == nil || isTransientStatus(resp.StatusCode):
+				// Only this GET failed (no answer, throttled, or a server error); the statement
+				// itself may still be running. uhttp does not retry it, so a handoff keeps the
+				// statement for the next call, and otherwise it is cancelled before the SDK's
+				// retry submits it again.
+				if handoff {
+					return resp, &StatementPendingError{Op: op, Handle: handle, Waited: time.Since(start)}
+				}
+				c.cancelStatement(ctx, op, handle)
+				if resp == nil {
+					// A dropped connection surfaces as a bare transport error, which the SDK
+					// does not retry.
+					return nil, uhttp.WrapErrors(codes.Unavailable,
+						fmt.Sprintf("%s: fetching statement result (statementHandle=%s)", op, handle), err)
+				}
+			}
+			return resp, err
+		}
+
+		switch resp.StatusCode {
+		case http.StatusOK:
+			if polls > 1 {
+				l.Info("snowflake: async statement finished",
+					zap.String("op", op),
+					zap.String("statementHandle", handle),
+					zap.Int("polls", polls),
+					zap.Duration("waited", time.Since(start)),
+				)
+			}
+			if !out.resultSetInline() {
+				return resp, uhttp.WrapErrors(codes.Internal,
+					fmt.Sprintf("%s: statement result has no result set (statementHandle=%s)", op, handle))
+			}
+			return resp, nil
+		case http.StatusAccepted:
+			// Still running; wait and ask again.
+		default:
+			return resp, uhttp.WrapErrors(codes.Internal,
+				fmt.Sprintf("%s: unexpected status %d fetching statement result (statementHandle=%s)", op, resp.StatusCode, handle))
+		}
+
+		if polls == 1 {
+			l.Info("snowflake: statement still running, polling for its result",
+				zap.String("op", op),
+				zap.String("statementHandle", handle),
+			)
+		}
+
+		if time.Now().Add(interval).After(deadline) {
+			return resp, stillRunning()
+		}
+
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			c.cancelStatement(ctx, op, handle)
+			return resp, ctx.Err()
+		case <-timer.C:
+		}
+		interval = min(interval*2, cfg.MaxInterval)
+	}
+}
+
+// isTransientStatus reports whether a failed handle GET says nothing about the statement itself.
+func isTransientStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+}
+
+// cancelStatement is best effort: it runs on its own context, so it works after ctx is cancelled,
+// and a failure is only logged because the caller already returns the error that matters.
+func (c *Client) cancelStatement(ctx context.Context, op, handle string) {
+	l := ctxzap.Extract(ctx)
+	cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), statementCancelTimeout)
+	defer cancel()
+
+	req, err := c.CancelStatementRequest(cancelCtx, handle)
+	if err != nil {
+		l.Warn("snowflake: could not build the request to cancel an abandoned statement",
+			zap.String("op", op), zap.String("statementHandle", handle), zap.Error(err))
+		return
+	}
+	resp, err := c.Do(req)
+	defer closeResponseBody(resp)
+	if err != nil {
+		// Debug: the caller's own error is what matters, and this can repeat on every page.
+		l.Debug("snowflake: could not cancel an abandoned statement",
+			zap.String("op", op), zap.String("statementHandle", handle), zap.Error(err))
+		return
+	}
+	l.Info("snowflake: cancelled an abandoned statement",
+		zap.String("op", op), zap.String("statementHandle", handle))
+}
+
+// doStatement sends a statement and awaits its result. The returned response is the last one
+// received, so callers classify errors from either leg the same way. Callers close it.
+func (c *Client) doStatement(
+	ctx context.Context,
+	op string,
+	req *http.Request,
+	out statementResult,
+	apiErr *SnowflakeError,
+	opts ...StatementOption,
+) (*http.Response, error) {
+	var o statementOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	if o.resumeHandle != "" {
+		resp, err := c.pollStatement(ctx, op, o.resumeHandle, out, apiErr, o.handoff)
+		if !statementGone(resp, apiErr, err) {
+			return resp, err
+		}
+		// The handle no longer answers (its result expired, or the statement was cancelled), so
+		// submit the statement again.
+		ctxzap.Extract(ctx).Info("snowflake: statement from the page token is no longer available, submitting it again",
+			zap.String("op", op),
+			zap.String("statementHandle", o.resumeHandle),
+			zap.Int("status", resp.StatusCode),
+			zap.String("code", apiErr.Code),
+		)
+		*apiErr = SnowflakeError{}
+	}
+
+	resp, err := c.Do(req, uhttp.WithJSONResponse(out), uhttp.WithErrorResponse(apiErr))
+	if err != nil {
+		return resp, err
+	}
+	resultResp, err := c.awaitStatement(ctx, op, resp, out, apiErr, o.handoff)
+	if resultResp == nil {
+		return resp, err
+	}
+	closeResponseBody(resp)
+	return resultResp, err
+}
+
+// statementNotFoundCode: Snowflake does not know the handle, e.g. its result expired (400).
+const statementNotFoundCode = "000709"
+
+// statementCancelledCode: the statement was cancelled (422).
+const statementCancelledCode = "000604"
+
+// statementGone reports whether a resumed handle can no longer give a result, so the statement has
+// to be submitted again. A statement that failed returns its own error instead: resubmitting it
+// would repeat the failing work and hide the error.
+func statementGone(resp *http.Response, apiErr *SnowflakeError, err error) bool {
+	if err == nil || resp == nil {
+		return false
+	}
+	return apiErr.Code == statementNotFoundCode || apiErr.Code == statementCancelledCode
+}
+
+type statementOptions struct {
+	handoff      bool
+	resumeHandle string
+}
+
+// StatementOption changes how a paginated list call waits for a long-running statement.
+type StatementOption func(*statementOptions)
+
+// WithStatementHandoff returns a statement it stops waiting for as a *StatementPendingError
+// instead of cancelling it.
+func WithStatementHandoff() StatementOption {
+	return func(o *statementOptions) { o.handoff = true }
+}
+
+// ResumeStatement polls a handed-off handle instead of submitting the statement, unless it is gone.
+func ResumeStatement(handle string) StatementOption {
+	return func(o *statementOptions) { o.resumeHandle = handle }
+}
+
+// StatementPendingError is a statement whose result was not fetched. With WithStatementHandoff it
+// keeps running and can be resumed; otherwise it was cancelled. Either way it is retryable.
+type StatementPendingError struct {
+	Op     string
+	Handle string
+	Waited time.Duration
+	// Cancelled means the handle must not be resumed.
+	Cancelled bool
+}
+
+func (e *StatementPendingError) Error() string {
+	cancelled := ""
+	if e.Cancelled {
+		cancelled = ", cancelled"
+	}
+	return fmt.Sprintf("%s: statement still running after %s%s (statementHandle=%s)",
+		e.Op, e.Waited.Round(time.Second), cancelled, e.Handle)
+}
+
+// GRPCStatus keeps the error retryable for callers that pass it on.
+func (e *StatementPendingError) GRPCStatus() *status.Status {
+	return status.New(codes.DeadlineExceeded, e.Error())
+}
+
 func (c *Client) GetStatementResponse(ctx context.Context, statementHandle string) (*http.Request, error) {
-	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), statementHandle)
+	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), url.PathEscape(statementHandle))
 	if err != nil {
 		return nil, err
 	}
@@ -322,9 +640,31 @@ func (c *Client) GetStatementResponse(ctx context.Context, statementHandle strin
 	)
 }
 
+// CancelStatementRequest builds POST /api/v2/statements/{handle}/cancel.
+// https://docs.snowflake.com/en/developer-guide/sql-api/reference#post-api-v2-statements-statementhandle-cancel
+func (c *Client) CancelStatementRequest(ctx context.Context, statementHandle string) (*http.Request, error) {
+	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), url.PathEscape(statementHandle), "cancel")
+	if err != nil {
+		return nil, err
+	}
+
+	u, err := url.Parse(stringUrl)
+	if err != nil {
+		return nil, err
+	}
+
+	return c.NewRequest(
+		ctx,
+		http.MethodPost,
+		u,
+		uhttp.WithAcceptJSONHeader(),
+		uhttp.WithHeader(AuthTypeHeaderKey, AuthTypeHeaderValue),
+	)
+}
+
 // https://docs.snowflake.com/en/developer-guide/sql-api/handling-responses#getting-the-results-from-the-response.
 func (c *Client) GetStatementPartition(ctx context.Context, statementHandle string, partitionID int) (*http.Request, error) {
-	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), statementHandle)
+	stringUrl, err := url.JoinPath(c.StatementsApiUrl.String(), url.PathEscape(statementHandle))
 	if err != nil {
 		return nil, err
 	}

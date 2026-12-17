@@ -72,9 +72,10 @@ func createUsersApiUrl(accountUrl string) (*url.URL, error) {
 
 // createUserApiUrl creates the URL for a specific user REST API endpoint.
 // The userName should be the actual identifier (case-sensitive if created with quotes).
-// url.JoinPath will properly encode the path segment.
+// url.JoinPath treats its elements as already escaped, so the name is escaped first: that keeps
+// a "/", "%" or "?" in it inside this one path segment.
 func createUserApiUrl(accountUrl string, userName string) (*url.URL, error) {
-	stringUrl, err := url.JoinPath(accountUrl, "api/v2/users", userName)
+	stringUrl, err := url.JoinPath(accountUrl, "api/v2/users", url.PathEscape(userName))
 	if err != nil {
 		return nil, err
 	}

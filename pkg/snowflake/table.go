@@ -85,32 +85,26 @@ func (c *Client) ListSchemasInDatabase(ctx context.Context, databaseName string)
 		return nil, dedupeAPIError(err)
 	}
 
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListSchemasInDatabase") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, err
+	resp2, err := c.awaitStatementResult(ctx, "ListSchemasInDatabase", resp1, &response, &apiErr)
+	defer closeResponseBody(resp2)
+	if err != nil {
+		if isAccessControlDenial(resp2, &apiErr) {
+			l.Debug("Insufficient privileges for SHOW SCHEMAS IN DATABASE (statement result)", zap.String("database", databaseName))
+			return nil, uhttp.WrapErrors(
+				codes.PermissionDenied,
+				fmt.Sprintf("baton-snowflake: insufficient privileges for SHOW SCHEMAS IN DATABASE %s (statement result)", databaseName),
+				ErrInsufficientPrivileges, err,
+			)
 		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			if isAccessControlDenial(resp2, &apiErr) {
-				l.Debug("Insufficient privileges for SHOW SCHEMAS IN DATABASE (statement result)", zap.String("database", databaseName))
-				return nil, uhttp.WrapErrors(
-					codes.PermissionDenied,
-					fmt.Sprintf("baton-snowflake: insufficient privileges for SHOW SCHEMAS IN DATABASE %s (statement result)", databaseName),
-					ErrInsufficientPrivileges, err,
-				)
-			}
-			if isSharedDatabaseUnavailable(resp2, &apiErr) {
-				l.Debug("Shared database is no longer available for SHOW SCHEMAS IN DATABASE (statement result)", zap.String("database", databaseName))
-				return nil, uhttp.WrapErrors(
-					codes.NotFound,
-					fmt.Sprintf("baton-snowflake: shared database unavailable for SHOW SCHEMAS IN DATABASE %s (statement result)", databaseName),
-					ErrSharedDatabaseUnavailable, err,
-				)
-			}
-			return nil, dedupeAPIError(err)
+		if isSharedDatabaseUnavailable(resp2, &apiErr) {
+			l.Debug("Shared database is no longer available for SHOW SCHEMAS IN DATABASE (statement result)", zap.String("database", databaseName))
+			return nil, uhttp.WrapErrors(
+				codes.NotFound,
+				fmt.Sprintf("baton-snowflake: shared database unavailable for SHOW SCHEMAS IN DATABASE %s (statement result)", databaseName),
+				ErrSharedDatabaseUnavailable, err,
+			)
 		}
+		return nil, dedupeAPIError(err)
 	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListSchemasInDatabase", &response.StatementsApiResponseBase,
@@ -208,34 +202,28 @@ func (c *Client) ListTablesInSchema(ctx context.Context, databaseName, schemaNam
 		return nil, "", dedupeAPIError(err)
 	}
 
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListTablesInSchema") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, "", err
+	resp2, err := c.awaitStatementResult(ctx, "ListTablesInSchema", resp1, &response, &apiErr)
+	defer closeResponseBody(resp2)
+	if err != nil {
+		if isAccessControlDenial(resp2, &apiErr) {
+			l.Debug("Insufficient privileges for SHOW TABLES IN SCHEMA (statement result)",
+				zap.String("database", databaseName), zap.String("schema", schemaName))
+			return nil, "", uhttp.WrapErrors(
+				codes.PermissionDenied,
+				fmt.Sprintf("baton-snowflake: insufficient privileges for SHOW TABLES IN SCHEMA %s.%s (statement result)", databaseName, schemaName),
+				ErrInsufficientPrivileges, err,
+			)
 		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			if isAccessControlDenial(resp2, &apiErr) {
-				l.Debug("Insufficient privileges for SHOW TABLES IN SCHEMA (statement result)",
-					zap.String("database", databaseName), zap.String("schema", schemaName))
-				return nil, "", uhttp.WrapErrors(
-					codes.PermissionDenied,
-					fmt.Sprintf("baton-snowflake: insufficient privileges for SHOW TABLES IN SCHEMA %s.%s (statement result)", databaseName, schemaName),
-					ErrInsufficientPrivileges, err,
-				)
-			}
-			if isSharedDatabaseUnavailable(resp2, &apiErr) {
-				l.Debug("Shared database is no longer available for SHOW TABLES IN SCHEMA (statement result)",
-					zap.String("database", databaseName), zap.String("schema", schemaName))
-				return nil, "", uhttp.WrapErrors(
-					codes.NotFound,
-					fmt.Sprintf("baton-snowflake: shared database unavailable for SHOW TABLES IN SCHEMA %s.%s (statement result)", databaseName, schemaName),
-					ErrSharedDatabaseUnavailable, err,
-				)
-			}
-			return nil, "", dedupeAPIError(err)
+		if isSharedDatabaseUnavailable(resp2, &apiErr) {
+			l.Debug("Shared database is no longer available for SHOW TABLES IN SCHEMA (statement result)",
+				zap.String("database", databaseName), zap.String("schema", schemaName))
+			return nil, "", uhttp.WrapErrors(
+				codes.NotFound,
+				fmt.Sprintf("baton-snowflake: shared database unavailable for SHOW TABLES IN SCHEMA %s.%s (statement result)", databaseName, schemaName),
+				ErrSharedDatabaseUnavailable, err,
+			)
 		}
+		return nil, "", dedupeAPIError(err)
 	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListTablesInSchema", &response.StatementsApiResponseBase,
@@ -310,16 +298,10 @@ func (c *Client) GetTable(ctx context.Context, database, schema, tableName strin
 		return nil, dedupeAPIError(err)
 	}
 
-	if c.needsStatementResultFetch(ctx, resp1, &response, "GetTable") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			return nil, dedupeAPIError(err)
-		}
+	awaitResp, err := c.awaitStatementResult(ctx, "GetTable", resp1, &response, &apiErr)
+	defer closeResponseBody(awaitResp)
+	if err != nil {
+		return nil, dedupeAPIError(err)
 	}
 
 	if err := c.drainRemainingPartitions(ctx, "GetTable", &response.StatementsApiResponseBase,
@@ -494,8 +476,8 @@ type tableGrantsFirstPage struct {
 	RowTypes      []RowType
 }
 
-// fetchTableGrantsFirstPage executes the SHOW GRANTS ON TABLE/VIEW query (the POST-then-GET dance,
-// with 422/insufficient-privilege handling on each leg) and returns partition 0. Split out of
+// fetchTableGrantsFirstPage executes the SHOW GRANTS ON TABLE/VIEW query (POST, then polling the
+// statement handle if the result isn't inline, with 422/insufficient-privilege handling on each leg) and returns partition 0. Split out of
 // ListTableGrants so that function stays a thin cache/cursor orchestrator, the same way
 // listTableGrantsPartition is a self-contained single-partition fetch for later pages.
 func (c *Client) fetchTableGrantsFirstPage(ctx context.Context, database, schema, tableName, objectKind string) (tableGrantsFirstPage, error) {
@@ -535,24 +517,18 @@ func (c *Client) fetchTableGrantsFirstPage(ctx context.Context, database, schema
 
 	handle := response.StatementHandle
 
-	if c.needsStatementResultFetch(ctx, resp, &response, "fetchTableGrantsFirstPage") {
-		req, err = c.GetStatementResponse(ctx, handle)
-		if err != nil {
-			return tableGrantsFirstPage{}, err
+	resp, err = c.awaitStatementResult(ctx, "fetchTableGrantsFirstPage", resp, &response, &apiErr)
+	defer closeResponseBody(resp)
+	if err != nil {
+		if isAccessControlDenial(resp, &apiErr) {
+			l.Debug("Insufficient privileges to show grants on table (statement result)", zap.String("table", fmt.Sprintf("%s.%s.%s", database, schema, tableName)))
+			return tableGrantsFirstPage{}, uhttp.WrapErrors(
+				codes.PermissionDenied,
+				fmt.Sprintf("baton-snowflake: insufficient privileges to show grants on table %s.%s.%s (statement result)", database, schema, tableName),
+				ErrInsufficientPrivileges, err,
+			)
 		}
-		resp, err = c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp)
-		if err != nil {
-			if isAccessControlDenial(resp, &apiErr) {
-				l.Debug("Insufficient privileges to show grants on table (statement result)", zap.String("table", fmt.Sprintf("%s.%s.%s", database, schema, tableName)))
-				return tableGrantsFirstPage{}, uhttp.WrapErrors(
-					codes.PermissionDenied,
-					fmt.Sprintf("baton-snowflake: insufficient privileges to show grants on table %s.%s.%s (statement result)", database, schema, tableName),
-					ErrInsufficientPrivileges, err,
-				)
-			}
-			return tableGrantsFirstPage{}, dedupeAPIError(err)
-		}
+		return tableGrantsFirstPage{}, dedupeAPIError(err)
 	}
 
 	grants, err := response.GetTableGrants()

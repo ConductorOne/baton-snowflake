@@ -210,7 +210,7 @@ func (r *GetUserRawResponse) GetValueByColumnName(columnName string) (string, bo
 	return "", false
 }
 
-func (c *Client) ListUsers(ctx context.Context, cursor string, limit int) ([]User, error) {
+func (c *Client) ListUsers(ctx context.Context, cursor string, limit int, opts ...StatementOption) ([]User, error) {
 	var queries []string
 	if cursor != "" {
 		queries = append(queries, fmt.Sprintf("SHOW USERS LIMIT %d FROM '%s';", limit, escapeStringLiteral(cursor)))
@@ -225,22 +225,10 @@ func (c *Client) ListUsers(ctx context.Context, cursor string, limit int) ([]Use
 
 	var response ListUsersRawResponse
 	var apiErr SnowflakeError
-	resp1, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-	defer closeResponseBody(resp1)
+	resp, err := c.doStatement(ctx, "ListUsers", req, &response, &apiErr, opts...)
+	defer closeResponseBody(resp)
 	if err != nil {
 		return nil, dedupeAPIError(err)
-	}
-
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListUsers") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			return nil, dedupeAPIError(err)
-		}
 	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListUsers", &response.StatementsApiResponseBase); err != nil {
@@ -291,7 +279,7 @@ func (c *Client) GetUser(ctx context.Context, ss sessions.SessionStore, username
 
 	var response GetUserRawResponse
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, "GetUser", req, &response, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
 		statusCode := 0

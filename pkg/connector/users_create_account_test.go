@@ -7,7 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
-	"strings"
+	"sync/atomic"
 	"testing"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
@@ -21,8 +21,11 @@ import (
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
+// describeUserRowType is the leading pair of the columns DESCRIBE USER reports; GetUser reads only these.
+var describeUserRowType = textColumns("property", "value")
+
 // describeUserBody is a minimal DESCRIBE USER result containing every property GetUser reads.
-const describeUserBody = `{"resultSetMetaData":{"numRows":0},"code":"090001","statementHandle":"h1",
+const describeUserBody = `{"resultSetMetaData":{"numRows":12,"rowType":[{"name":"property","type":"text"},{"name":"value","type":"text"}]},"code":"090001","statementHandle":"h1",
 "data":[["NAME","alice"],["LOGIN_NAME","alice"],["DISPLAY_NAME","alice"],["FIRST_NAME",""],["LAST_NAME",""],
 ["EMAIL",""],["DISABLED","false"],["SNOWFLAKE_LOCK","false"],["DEFAULT_ROLE",""],["TYPE","PERSON"],
 ["HAS_MFA","false"],["COMMENT",""]]}`
@@ -39,8 +42,7 @@ func createAccountWith(t *testing.T, opts *v2.LocalCredentialOptions) (map[strin
 			return
 		}
 		// Any statement (DESCRIBE USER) gets the canned describe result.
-		resp := strings.Replace(describeUserBody, `"numRows":0`, `"numRows":12,"rowType":[{"name":"property","type":"text"},{"name":"value","type":"text"}]`, 1)
-		_, _ = w.Write([]byte(resp))
+		_, _ = w.Write([]byte(describeUserBody))
 	}))
 	defer srv.Close()
 
@@ -408,7 +410,7 @@ func createAccountFixture(t *testing.T, username string, createStatus, lookupSta
 				return
 			}
 			if user == nil {
-				_, _ = w.Write([]byte(`{"data":[]}`))
+				_, _ = w.Write([]byte(`{"resultSetMetaData":{"numRows":0,"rowType":[{"name":"property","type":"text"},{"name":"value","type":"text"}]},"data":[]}`))
 				return
 			}
 			data := [][]string{
@@ -424,7 +426,10 @@ func createAccountFixture(t *testing.T, username string, createStatus, lookupSta
 					row[1] = "null"
 				}
 			}
-			if err := json.NewEncoder(w).Encode(map[string]any{"data": data}); err != nil {
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"resultSetMetaData": map[string]any{"numRows": len(data), "rowType": describeUserRowType},
+				"data":              data,
+			}); err != nil {
 				t.Errorf("encode describe response: %v", err)
 			}
 		default:
@@ -496,4 +501,29 @@ func TestIdentityMatches(t *testing.T) {
 			require.Equal(t, tc.want, identityMatches(&tc.request, &tc.existing))
 		})
 	}
+}
+
+// A lookup that fails for good must not be retried as a 422 just because the statement handle in
+// its error message happens to contain those digits.
+func TestFetchUserWithSQLRetryIgnores422InStatementHandle(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+		}
+		// The POST goes async; the handle then answers 200 with no result set, a permanent error.
+		_ = json.NewEncoder(w).Encode(map[string]any{"statementHandle": "01b8f0a2-0000-e422-0000-0004c40e25b6"})
+	}))
+	t.Cleanup(server.Close)
+
+	client, err := snowflake.New(server.URL, snowflake.JWTConfig{}, server.Client())
+	require.NoError(t, err)
+	b := newUserBuilder(client, secretOptions{})
+
+	_, err = b.fetchUserWithSQLRetry(context.Background(), "alice")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "e422")
+	assert.EqualValues(t, 1, posts.Load(), "a non-422 error must not be retried")
 }

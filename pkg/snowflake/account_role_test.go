@@ -36,6 +36,8 @@ func captureStatement(t *testing.T, capturedSQL *string) *httptest.Server {
 			"statementHandle": "handle",
 			"resultSetMetadata": map[string]interface{}{
 				"numRows": 0,
+				// Snowflake describes the columns even for a zero-row result.
+				"rowType": []map[string]interface{}{{"name": "name", "type": "text"}},
 			},
 			"data": [][]string{},
 		})

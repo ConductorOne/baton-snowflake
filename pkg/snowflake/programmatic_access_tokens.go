@@ -18,7 +18,7 @@ type ProgrammaticAccessToken struct {
 }
 
 func (c *Client) RoleGrantedToUser(ctx context.Context, userName, roleName string) (bool, error) {
-	result, err := c.executeStatement(ctx, fmt.Sprintf("SHOW GRANTS TO USER %s;", quoteIdentifier(userName)))
+	result, err := c.executeStatement(ctx, "RoleGrantedToUser", fmt.Sprintf("SHOW GRANTS TO USER %s;", quoteIdentifier(userName)))
 	if err != nil {
 		return false, err
 	}
@@ -43,7 +43,7 @@ func (c *Client) RoleGrantedToUser(ctx context.Context, userName, roleName strin
 }
 
 func (c *Client) ListProgrammaticAccessTokens(ctx context.Context, userName string) ([]ProgrammaticAccessToken, error) {
-	result, err := c.executeStatement(ctx, fmt.Sprintf("SHOW USER PROGRAMMATIC ACCESS TOKENS FOR USER %s;", quoteIdentifier(userName)))
+	result, err := c.executeStatement(ctx, "ListProgrammaticAccessTokens", fmt.Sprintf("SHOW USER PROGRAMMATIC ACCESS TOKENS FOR USER %s;", quoteIdentifier(userName)))
 	if err != nil {
 		return nil, err
 	}
@@ -86,7 +86,7 @@ func (c *Client) CreateProgrammaticAccessToken(ctx context.Context, userName, to
 		"ALTER USER %s ADD PROGRAMMATIC ACCESS TOKEN %s%s DAYS_TO_EXPIRY = %d;",
 		quoteIdentifier(userName), quoteIdentifier(tokenName), roleClause, daysToExpiry,
 	)
-	result, err := c.executeStatementAsUserAdmin(ctx, statement)
+	result, err := c.executeStatementAsUserAdmin(ctx, "CreateProgrammaticAccessToken", statement)
 	if err != nil {
 		return "", err
 	}
@@ -110,19 +110,21 @@ func (c *Client) RemoveProgrammaticAccessToken(ctx context.Context, userName, to
 		"ALTER USER IF EXISTS %s REMOVE PROGRAMMATIC ACCESS TOKEN IF EXISTS %s;",
 		quoteIdentifier(userName), quoteIdentifier(tokenName),
 	)
-	_, err := c.executeStatementAsUserAdmin(ctx, statement)
+	_, err := c.executeStatementAsUserAdmin(ctx, "RemoveProgrammaticAccessToken", statement)
 	return err
 }
 
-func (c *Client) executeStatement(ctx context.Context, statement string) (*StatementsApiResponseBase, error) {
-	result, err := c.executeStatementWithRole(ctx, statement, "")
+// executeStatement runs a read-only statement as the session's default role. op names the
+// caller in logs and errors, since the statement text is not logged.
+func (c *Client) executeStatement(ctx context.Context, op, statement string) (*StatementsApiResponseBase, error) {
+	result, err := c.executeStatementWithRole(ctx, op, statement, "")
 	if err != nil {
 		return nil, err
 	}
 	// No statement text in the log context: these statements carry usernames (often emails) and
 	// token names. When a result spans multiple partitions, drainRemainingPartitions logs the
 	// statementHandle, which is enough to correlate a log line back to the request.
-	if err := c.drainRemainingPartitions(ctx, "executeStatement", result); err != nil {
+	if err := c.drainRemainingPartitions(ctx, op, result); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -131,38 +133,25 @@ func (c *Client) executeStatement(ctx context.Context, statement string) (*State
 // executeStatementAsUserAdmin runs a statement that mutates another user. The session's
 // default role is not guaranteed to hold ALTER USER on other users, which is why
 // SetUserDisabled, CreateUserREST and DeleteUserREST all force UserAdminRole too.
-func (c *Client) executeStatementAsUserAdmin(ctx context.Context, statement string) (*StatementsApiResponseBase, error) {
-	return c.executeStatementWithRole(ctx, statement, UserAdminRole)
+func (c *Client) executeStatementAsUserAdmin(ctx context.Context, op, statement string) (*StatementsApiResponseBase, error) {
+	return c.executeStatementWithRole(ctx, op, statement, UserAdminRole)
 }
 
-func (c *Client) executeStatementWithRole(ctx context.Context, statement, role string) (*StatementsApiResponseBase, error) {
+// executeStatementWithRole runs one statement and returns its result set, polling the statement
+// handle while the statement is still running (see awaitStatementResult).
+func (c *Client) executeStatementWithRole(ctx context.Context, op, statement, role string) (*StatementsApiResponseBase, error) {
 	req, err := c.PostStatementRequestWithRole(ctx, []string{statement}, role)
 	if err != nil {
 		return nil, err
 	}
 	var result StatementsApiResponseBase
 	var apiErr SnowflakeError
-	resp, err := c.Do(req, uhttp.WithJSONResponse(&result), uhttp.WithErrorResponse(&apiErr))
+	resp, err := c.doStatement(ctx, op, req, &result, &apiErr)
 	defer closeResponseBody(resp)
 	if err != nil {
+		// Snowflake reports an access-control denial on whichever leg surfaces the
+		// statement's outcome, and a statement that went async reports it on the handle.
 		return nil, classifyStatementError(resp, &apiErr, err)
-	}
-	if result.StatementHandle == "" {
-		return &result, nil
-	}
-	if c.needsStatementResultFetch(ctx, resp, &result, "executeStatementWithRole") {
-		req, err = c.GetStatementResponse(ctx, result.StatementHandle)
-		if err != nil {
-			return nil, err
-		}
-		resp, err = c.Do(req, uhttp.WithJSONResponse(&result), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp)
-		if err != nil {
-			// Same classification as the POST leg: Snowflake reports an access-control
-			// denial on whichever leg surfaces the statement's outcome, and a statement
-			// that went async reports it here.
-			return nil, classifyStatementError(resp, &apiErr, err)
-		}
 	}
 	return &result, nil
 }

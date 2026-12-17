@@ -3,8 +3,6 @@ package snowflake
 import (
 	"context"
 	"strconv"
-
-	"github.com/conductorone/baton-sdk/pkg/uhttp"
 )
 
 // organizationAccountStructFieldToColumnMap maps OrganizationAccount fields to the
@@ -55,40 +53,16 @@ func (c *Client) ListOrganizationAccounts(ctx context.Context) ([]OrganizationAc
 
 	var response ListOrganizationAccountsRawResponse
 	var apiErr SnowflakeError
-	resp1, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-	defer closeResponseBody(resp1)
-	if err != nil {
-		statusCode := 0
-		if resp1 != nil {
-			statusCode = resp1.StatusCode
-		}
-		return nil, statusCode, dedupeAPIError(err)
-	}
-
-	// Status code of whichever leg carried the result set. Callers read it to tell the
-	// org-accounts-unavailable case apart from a hard failure, so it has to follow the
-	// result rather than always come from the follow-up GET.
+	resp, err := c.doStatement(ctx, "ListOrganizationAccounts", req, &response, &apiErr)
+	defer closeResponseBody(resp)
+	// Status code of whichever request carried the result set, or failed. Callers read it to
+	// tell the org-accounts-unavailable case apart from a hard failure.
 	statusCode := 0
-	if resp1 != nil {
-		statusCode = resp1.StatusCode
+	if resp != nil {
+		statusCode = resp.StatusCode
 	}
-	if c.needsStatementResultFetch(ctx, resp1, &response, "ListOrganizationAccounts") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return nil, 0, err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			code := 0
-			if resp2 != nil {
-				code = resp2.StatusCode
-			}
-			return nil, code, dedupeAPIError(err)
-		}
-		if resp2 != nil {
-			statusCode = resp2.StatusCode
-		}
+	if err != nil {
+		return nil, statusCode, dedupeAPIError(err)
 	}
 
 	if err := c.drainRemainingPartitions(ctx, "ListOrganizationAccounts", &response.StatementsApiResponseBase); err != nil {
@@ -113,22 +87,10 @@ func (c *Client) CountUsers(ctx context.Context) (int64, error) {
 
 	var response StatementsApiResponseBase
 	var apiErr SnowflakeError
-	resp1, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-	defer closeResponseBody(resp1)
+	resp, err := c.doStatement(ctx, "CountUsers", req, &response, &apiErr)
+	defer closeResponseBody(resp)
 	if err != nil {
 		return 0, dedupeAPIError(err)
-	}
-
-	if c.needsStatementResultFetch(ctx, resp1, &response, "CountUsers") {
-		req, err = c.GetStatementResponse(ctx, response.StatementHandle)
-		if err != nil {
-			return 0, err
-		}
-		resp2, err := c.Do(req, uhttp.WithJSONResponse(&response), uhttp.WithErrorResponse(&apiErr))
-		defer closeResponseBody(resp2)
-		if err != nil {
-			return 0, dedupeAPIError(err)
-		}
 	}
 
 	if len(response.Data) == 0 || len(response.Data[0]) == 0 {

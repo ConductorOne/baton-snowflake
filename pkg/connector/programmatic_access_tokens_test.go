@@ -128,7 +128,7 @@ func serveCredentialIssueMock(t *testing.T, mock credentialIssueMock) *httptest.
 		case strings.HasPrefix(request.Statement, "DESCRIBE USER"):
 			time.Sleep(mock.preflightDelay)
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"resultSetMetadata": map[string]any{"numRows": 12},
+				"resultSetMetadata": map[string]any{"numRows": 12, "rowType": describeUserRowType},
 				"data": [][]string{
 					{"NAME", "service-user"}, {"LOGIN_NAME", "service-user"}, {"DISPLAY_NAME", "Service User"},
 					{"FIRST_NAME", ""}, {"LAST_NAME", ""}, {"EMAIL", ""}, {"DISABLED", "false"},

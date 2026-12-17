@@ -3,6 +3,7 @@ package connector
 import (
 	"context"
 	"fmt"
+	"time"
 
 	v2 "github.com/conductorone/baton-sdk/pb/c1/connector/v2"
 	"github.com/conductorone/baton-sdk/pkg/annotations"
@@ -38,14 +39,20 @@ func accountRoleResource(accountRole *snowflake.AccountRole) (*v2.Resource, erro
 }
 
 func (o *accountRoleBuilder) List(ctx context.Context, parentResourceID *v2.ResourceId, opts rs.SyncOpAttrs) ([]*v2.Resource, *rs.SyncOpResults, error) {
-	bag, cursor, err := parseCursorFromToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
+	page, err := parsePageToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
 	if err != nil {
 		return nil, nil, wrapError(err, "failed to get next page offset")
 	}
+	bag := page.bag
 
-	accountRoles, err := o.client.ListAccountRoles(ctx, cursor, resourcePageSize)
+	now := time.Now()
+	accountRoles, err := o.client.ListAccountRoles(ctx, page.cursor, resourcePageSize, page.statementOptions(now)...)
 	if err != nil {
-		return nil, nil, wrapError(err, "failed to list account roles")
+		next, err := page.handOff(err, now)
+		if err != nil {
+			return nil, nil, wrapError(err, "failed to list account roles")
+		}
+		return nil, next, nil
 	}
 
 	if err := o.client.CacheAccountRoles(ctx, opts.Session, accountRoles); err != nil {
@@ -130,14 +137,21 @@ func accountRoleGrantsPageLimit(role *v2.Resource) snowflake.GranteePageLimit {
 }
 
 func (o *accountRoleBuilder) Grants(ctx context.Context, resource *v2.Resource, opts rs.SyncOpAttrs) ([]*v2.Grant, *rs.SyncOpResults, error) {
-	bag, cursor, err := parseCursorFromToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
+	page, err := parsePageToken(opts.PageToken.Token, &v2.ResourceId{ResourceType: o.resourceType.Id})
 	if err != nil {
 		return nil, nil, wrapError(err, "failed to get next page offset")
 	}
+	bag := page.bag
 
-	accountRoleGrantees, nextCursor, err := o.client.ListAccountRoleGrantees(ctx, resource.DisplayName, cursor, accountRoleGrantsPageLimit(resource))
+	now := time.Now()
+	accountRoleGrantees, nextCursor, err := o.client.ListAccountRoleGrantees(
+		ctx, resource.DisplayName, page.cursor, accountRoleGrantsPageLimit(resource), page.statementOptions(now)...)
 	if err != nil {
-		return nil, nil, wrapError(err, "failed to list account role grantees")
+		next, err := page.handOff(err, now)
+		if err != nil {
+			return nil, nil, wrapError(err, "failed to list account role grantees")
+		}
+		return nil, next, nil
 	}
 
 	var grants []*v2.Grant
