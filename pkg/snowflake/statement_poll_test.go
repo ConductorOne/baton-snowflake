@@ -365,17 +365,18 @@ func TestCreateProgrammaticAccessToken_PollsAsyncStatement(t *testing.T) {
 	assert.Equal(t, 2, gets, "one still-running poll, then the result")
 }
 
-// An issuance still running when the wait budget runs out is an error, never an empty secret:
-// the token may exist in Snowflake by then, and a caller handed "" would record a credential
-// nobody can use and nobody can revoke.
-func TestCreateProgrammaticAccessToken_StillRunningIsNotAnEmptySecret(t *testing.T) {
+// An issuance still running when the wait budget runs out fails with DeadlineExceeded naming the
+// statement handle, and the statement is cancelled so Snowflake does not go on to create a token
+// whose secret nobody will receive.
+func TestCreateProgrammaticAccessToken_StillRunningIsDeadlineExceededAndCancelled(t *testing.T) {
 	srv := newAsyncStatementServer(t, stillRunning(), stillRunning())
 	client := newPollTestClient(t, srv, 20*time.Millisecond)
 
-	secret, err := client.CreateProgrammaticAccessToken(context.Background(), "ALICE", "TOKEN", "", 1)
+	_, err := client.CreateProgrammaticAccessToken(context.Background(), "ALICE", "TOKEN", "", 1)
 	require.Error(t, err)
-	assert.Empty(t, secret)
 	assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
+	assert.Contains(t, err.Error(), "still running")
+	assert.Contains(t, err.Error(), pollTestHandle)
 	assert.Equal(t, []string{pollTestCancelPath}, srv.cancels())
 }
 
