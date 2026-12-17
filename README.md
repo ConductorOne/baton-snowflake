@@ -7,7 +7,7 @@
 `baton-snowflake` is a connector for Baton built using the [Baton SDK](https://github.com/conductorone/baton-sdk). It
 works with Snowflake V6 API.
 
-Check out [Baton](https://github.com/conductorone/baton) to learn more about the project in general.
+Check out [Baton](https://github.com/conductorone/baton-sdk) to learn more about the project in general.
 
 # Prerequisites
 
@@ -237,7 +237,6 @@ docker run --rm \
 -e BATON_USER_IDENTIFIER=user1 \
 -e BATON_PRIVATE_KEY_PATH=/out/my-private-key.pem \
 public.ecr.aws/conductorone/baton-snowflake:latest -f "/out/sync.c1z"
-docker run --rm -v $(pwd):/out ghcr.io/conductorone/baton:latest -f "/out/sync.c1z" resources
 
 ```
 
@@ -245,7 +244,7 @@ docker run --rm -v $(pwd):/out ghcr.io/conductorone/baton:latest -f "/out/sync.c
 
 ```
 
-go install github.com/conductorone/baton/cmd/baton@main
+git clone --depth 1 https://github.com/ConductorOne/baton-sdk && (cd baton-sdk && go install ./cmd/baton)
 go install github.com/conductorone/baton-snowflake/cmd/baton-snowflake@main
 
 BATON_ACCOUNT_URL=https://abcdsa-abcdsa123.snowflakecomputing.com \
