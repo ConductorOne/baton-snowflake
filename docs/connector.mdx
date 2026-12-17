@@ -426,21 +426,19 @@ If you're seeing a `422 unprocessable entity` or `401 unauthorized` error in the
 
 If the logs show `401: JWT token is invalid` and the connector stays in **Syncing**, check the format of the account identifier. Use the locator or the hyphenated `<orgname>-<accountname>` form, not `<orgname>.<accountname>`.
 
-If the logs show `code = DeadlineExceeded desc = Request failed with status 408` with Snowflake error code `000630`, Snowflake cancelled the statement when it reached its own timeout. Raise `STATEMENT_TIMEOUT_IN_SECONDS` on the warehouse, the user, or the account, or give the connector's role a larger warehouse.
+If the logs show `Statement reached its statement or warehouse timeout`, Snowflake cancelled the statement when it reached its own timeout. Raise `STATEMENT_TIMEOUT_IN_SECONDS` on the warehouse, the user, or the account, or give the connector's role a larger warehouse.
 
 ### Syncs that end on an unfinished statement
 
 Snowflake answers `POST /api/v2/statements` with the complete result set when the statement finishes inside the API's synchronous window, and with `202` and a statement handle when it does not. Large result sets outlive that window routinely: `SHOW USERS` on an account with tens of thousands of users is the common case.
 
-The connector polls the handle until the statement finishes. Earlier versions read a second `202` as an empty page and stopped paginating there, so the sync reported success with part of the account missing. A sync that used to complete with rows missing can now end in an error instead. That error is the connector refusing to treat an unfinished statement as an empty result.
-
-The poll runs for up to three minutes per statement, or until 15 seconds before the request's deadline, whichever comes first. A page that can carry its unfinished statement to the next page does so, for up to one hour. Past that, the page fails with:
+The connector polls the handle until the statement finishes, and a page carries an unfinished statement to the next page instead of returning it empty. A statement that stays unfinished for too long fails the page with:
 
 ```
 statement did not finish within 1h0m0s; check the warehouse's load and size
 ```
 
-Both outcomes have the same cause: the statement takes longer than the sync can wait for it. Give the connector's role a larger warehouse, or reduce what each statement scans. The **Excluded Databases** setting removes whole databases and all of their tables from every sync.
+Both outcomes have the same cause: the statement takes longer than the sync can wait for it. Give the connector's role a larger warehouse. **Excluded Databases** will not help with the account-wide statements (`SHOW USERS`, `SHOW DATABASES`, `SHOW ROLES`), but it does remove whole databases and their tables from the per-table statements that run afterwards.
 
 <Note>
 The connector cancels a statement it stops waiting for, so the statement does not keep consuming credits alongside the retry. That cancel is best effort. When it does not reach Snowflake, the account's `STATEMENT_TIMEOUT_IN_SECONDS` is what ends the statement, and its default is two days. A statement carried to the next page is left running on purpose, because the next page resumes it.
